@@ -22,8 +22,9 @@
 
   <img src="docs/menubar.png" width="220" alt="Menu bar modes">
 
+- **Keep awake**: keep the Mac from sleeping while Claude Code or Codex is working, or for 1, 2, 4 or 8 hours, or until you stop it. It can also keep going with the lid closed, so agents keep working with the laptop shut. [More below](#keep-awake)
 - **Private by design**: no network requests, no API keys, no logins. Gauge only reads files that Claude Code and Codex already write on your Mac
-- About 700 lines of Swift in one file, with no dependencies
+- About 1,300 lines of Swift in one file, with no dependencies
 
 ## How it gets the data
 
@@ -85,6 +86,19 @@ where `$input` is the JSON your script read from stdin.
 
 Nothing to set up. Use Codex as normal.
 
+## Keep awake
+
+Pick an option in the panel's **Keep awake** section. Click it again, or turn off the switch, to stop.
+
+- **While agents work**: the Mac stays awake while Claude Code or Codex is working, and for 10 minutes after their last activity. Gauge treats a write to a session log (`~/.claude/projects`, `~/.codex/sessions`) as activity. The grace period covers long builds or test runs, which write nothing until they finish
+- **1h, 2h, 4h, 8h, ∞**: stays awake for that long
+
+On its own, Keep awake only stops *idle* sleep: the display can still turn off, and closing the lid still puts the Mac to sleep.
+
+**Keep going with the lid closed** also turns sleep fully off (`pmset disablesleep 1`) whenever Keep awake is active. This needs root, so the first time you turn it on, Gauge asks for your administrator password once. It uses it to install a sudoers rule, `/etc/sudoers.d/gauge-lid`, that lets your user run only `pmset disablesleep 1` and `pmset disablesleep 0` without a password. Normal sleep comes back as soon as Keep awake stops, when Gauge quits, or on the next launch if Gauge crashed. If the lid was closed in the meantime, Gauge puts the Mac to sleep then.
+
+A closed MacBook running flat out gets warm and drains its battery, so keep it plugged in and out of a bag. To remove the rule: `sudo rm /etc/sudoers.d/gauge-lid`.
+
 ## Development
 
 ```sh
@@ -98,6 +112,7 @@ Colours live in `Palette` in `Gauge.swift`. The provider icons are drawn in `dra
 ## Caveats
 
 - The Codex session log format isn't a public API, so a Codex update could change it and break the Codex section until Gauge is updated.
+- Keep awake can't stop sleep that you ask for yourself (Apple menu > Sleep), or sleep caused by a critically low battery.
 - The app is ad-hoc signed, not notarized, so you need to build it yourself.
 
 ## Contributing
