@@ -593,6 +593,16 @@ final class KeepAwake: ObservableObject {
         }
     }
 
+    /// One-word status for the collapsed header, or nil when off.
+    func shortStatus(now: Date) -> String? {
+        switch option {
+        case nil: return nil
+        case .agents: return agentsWorking ? "On · agents working" : "On · waiting for agents"
+        case .minutes: return until.map { "On · \(countdown(to: $0.timeIntervalSince1970, from: now)) left" }
+        case .forever: return "On"
+        }
+    }
+
     /// The caption under the lid switch, and whether it's a warning.
     var lidCaption: (text: String, warning: Bool) {
         if lidBusy { return ("Waiting for the administrator password…", false) }
@@ -1110,53 +1120,78 @@ struct PanelSwitch: View {
     }
 }
 
+/// Collapsed by default to a single line, so it stays out of the way for people who don't use it.
 struct KeepAwakeSection: View {
     @ObservedObject var awake: KeepAwake
     let now: Date
+    @AppStorage("keepAwakeExpanded") private var expanded = false
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let palette = Palette(scheme: scheme)
         let caption = awake.lidCaption
+        let open = expanded || renderingSnapshot
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Keep awake").font(.system(size: 12, weight: .semibold)).foregroundStyle(palette.text)
-                    Text(awake.status(now: now)).font(.system(size: 11)).foregroundStyle(palette.muted)
-                        .lineLimit(1)
-                        .monospacedDigit()
+                Button { expanded.toggle() } label: {
+                    HStack(alignment: open ? .firstTextBaseline : .center, spacing: 5) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(palette.muted)
+                            .rotationEffect(.degrees(open ? 90 : 0))
+                            .frame(width: 10)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Keep awake").font(.system(size: 12, weight: .semibold)).foregroundStyle(palette.text)
+                            if open {
+                                Text(awake.status(now: now)).font(.system(size: 11)).foregroundStyle(palette.muted)
+                                    .lineLimit(1)
+                                    .monospacedDigit()
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
                 }
-                Spacer()
-                PanelSwitch(isOn: awake.option != nil) { on in
-                    on ? awake.start(awake.lastOption) : awake.stop()
+                .buttonStyle(.plain)
+                .help(open ? "Hide Keep awake" : "Show Keep awake")
+
+                if open {
+                    PanelSwitch(isOn: awake.option != nil) { on in
+                        on ? awake.start(awake.lastOption) : awake.stop()
+                    }
+                    .help("Start or stop keeping the Mac awake")
+                } else if let short = awake.shortStatus(now: now) {
+                    // Collapsed but running: still say so.
+                    Text(short).font(.system(size: 11)).foregroundStyle(palette.muted).monospacedDigit()
                 }
-                .help("Start or stop keeping the Mac awake")
             }
 
-            VStack(spacing: 6) {
-                Chip(label: AwakeOption.agents.label, selected: awake.option == .agents) { awake.toggle(.agents) }
-                    .help("Stay awake while Claude Code or Codex is working, and up to 10 minutes after")
-                HStack(spacing: 6) {
-                    ForEach(AwakeOption.timed) { option in
-                        Chip(label: option.label, selected: awake.option == option) { awake.toggle(option) }
+            if open {
+                VStack(spacing: 6) {
+                    Chip(label: AwakeOption.agents.label, selected: awake.option == .agents) { awake.toggle(.agents) }
+                        .help("Stay awake while Claude Code or Codex is working, and up to 10 minutes after")
+                    HStack(spacing: 6) {
+                        ForEach(AwakeOption.timed) { option in
+                            Chip(label: option.label, selected: awake.option == option) { awake.toggle(option) }
+                        }
                     }
                 }
-            }
 
-            HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Keep going with the lid closed").font(.system(size: 12)).foregroundStyle(palette.text)
-                    Text(caption.text).font(.system(size: 11))
-                        .foregroundStyle(caption.warning ? palette.warning : palette.muted)
-                        .lineLimit(1)
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Keep going with the lid closed").font(.system(size: 12)).foregroundStyle(palette.text)
+                        Text(caption.text).font(.system(size: 11))
+                            .foregroundStyle(caption.warning ? palette.warning : palette.muted)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    PanelSwitch(isOn: awake.lidPreferred || awake.lidBusy) { awake.setLidPreferred($0) }
+                        .disabled(awake.lidBusy)
+                        .help("Turns sleep fully off while Keep awake is on, so closing the lid doesn't stop your agents")
                 }
-                Spacer()
-                PanelSwitch(isOn: awake.lidPreferred || awake.lidBusy) { awake.setLidPreferred($0) }
-                    .disabled(awake.lidBusy)
-                    .help("Turns sleep fully off while Keep awake is on, so closing the lid doesn't stop your agents")
+                .padding(.top, 2)
             }
-            .padding(.top, 2)
         }
     }
 }

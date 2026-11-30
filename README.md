@@ -88,7 +88,7 @@ Nothing to set up. Use Codex as normal.
 
 ## Keep awake
 
-Pick an option in the panel's **Keep awake** section. Click it again, or turn off the switch, to stop.
+Open the panel's **Keep awake** section (collapsed by default, it shows one line until you click it) and pick an option. Click it again, or turn off the switch, to stop.
 
 - **While agents work**: the Mac stays awake while Claude Code or Codex is working, and for 10 minutes after their last activity. Gauge treats a write to a session log (`~/.claude/projects`, `~/.codex/sessions`) as activity. The grace period covers long builds or test runs, which write nothing until they finish
 - **1h, 2h, 4h, 8h, ∞**: stays awake for that long
