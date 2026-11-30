@@ -695,6 +695,13 @@ final class KeepAwake: ObservableObject {
         if SleepOverride.sync({ SleepOverride.clear() }) {
             UserDefaults.standard.set(false, forKey: Self.markerKey)
             Watchdog.disarm()
+            // Quitting with the lid shut (logout, pkill) would otherwise leave the Mac running: the watchdog
+            // stands down once disarmed. Same retries as sleepIfLidClosed, but blocking, since nothing
+            // scheduled runs after quit.
+            for _ in 0..<6 where Lid.isClosed {
+                if Lid.closingSleeps, Lid.sleepNow() { break }
+                Thread.sleep(forTimeInterval: 0.5)
+            }
         }
     }
 

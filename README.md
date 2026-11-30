@@ -125,7 +125,10 @@ If Gauge itself dies or hangs while the override is on, a small watchdog process
 ./build.sh                                            # build, install to ~/Applications, relaunch
 build/Gauge.app/Contents/MacOS/Gauge --snapshot out.png dark   # render the panel with sample data
 swift icon/make-icon.swift icon/AppIcon-1024.png      # redraw the app icon
+tests/keep-awake.sh status                            # what Keep awake has set right now
 ```
+
+`tests/keep-awake.sh` also has guided lid tests for a real MacBook: `stay-awake`, `agents-end`, `quit` and `crash`. Each asks you to close and open the lid, then reads the power log and prints PASS or FAIL. Run it with no arguments for details.
 
 Colours live in `Palette` in `Gauge.swift`. The provider icons are drawn in `drawProviderIcon`; `icon/claude.svg` and `icon/codex.svg` show the same design as standalone SVGs.
 
