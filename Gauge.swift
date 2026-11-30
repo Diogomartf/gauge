@@ -1421,12 +1421,13 @@ struct KeepAwakeSection: View {
         let caption = awake.lidCaption
         let open = expanded || renderingSnapshot
         let now = store.now
-        // Each agent's logo, lit while that agent is working: Claude in full grey, Codex in its blue.
+        // Each agent's logo on the button.
         let agentIcons = Provider.allCases.map { p in
             Chip.Icon(id: p.rawValue,
                       image: providerLogo(p, size: 18),
-                      lit: awake.isWorking(p),
-                      tint: p == .claude ? palette.text : palette.fill(p))   // Claude in greyscale
+                      // Claude stays in the same grey as an idle logo; Codex lights up in its blue.
+                      lit: p == .codex && awake.isWorking(p),
+                      tint: palette.fill(p))
         }
 
         VStack(alignment: .leading, spacing: 10) {
