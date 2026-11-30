@@ -1246,14 +1246,13 @@ struct ProviderSection: View {
 
 /// A pill button: the keep awake durations.
 struct Chip: View {
-    /// An icon shown after the label: in its own colour when lit, faded otherwise. On a selected
-    /// (accent-filled) chip it sits on a small white disc so it stands out from the fill.
+    /// An icon shown after the label, on a transparent background: only its colour changes. Lit, it
+    /// takes its own colour (white on a selected, accent-filled chip); otherwise it's faded.
     struct Icon: Identifiable {
         let id: String
         let image: NSImage
         let lit: Bool
-        let tint: Color        // on the chip's own background
-        let tintOnDisc: Color  // on the white disc of a selected chip
+        let tint: Color
     }
 
     let label: String
@@ -1271,11 +1270,9 @@ struct Chip: View {
                     ForEach(icons) { icon in
                         Image(nsImage: icon.image)
                             .renderingMode(.template)
-                            .foregroundStyle(icon.lit ? (selected ? icon.tintOnDisc : icon.tint) : palette.muted)
+                            .foregroundStyle(selected ? Color.white : icon.lit ? icon.tint : palette.muted)
                             .frame(width: 18, height: 18)
-                            .padding(1.5)
-                            .background(Circle().fill(selected ? Color.white : .clear))
-                            .opacity(icon.lit ? 1 : 0.55)
+                            .opacity(icon.lit ? 1 : selected ? 0.4 : 0.55)
                     }
                 }
             }
@@ -1339,8 +1336,7 @@ struct KeepAwakeSection: View {
             Chip.Icon(id: p.rawValue,
                       image: providerIcon(p, fraction: Double(store.tightest(p) ?? 0) / 100, size: 18),
                       lit: awake.isWorking(p),
-                      tint: palette.fill(p),
-                      tintOnDisc: Palette(scheme: .light).fill(p))
+                      tint: palette.fill(p))
         }
 
         VStack(alignment: .leading, spacing: 10) {
