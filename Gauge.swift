@@ -1487,18 +1487,23 @@ struct KeepAwakeSection: View {
                     }
                 }
 
+                // An add-on to Keep awake: visible but dimmed and locked until Keep awake is on.
+                let keepAwakeOn = awake.option != nil
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Keep going with the lid closed").font(.system(size: 12)).foregroundStyle(palette.text)
-                        Text(caption.text).font(.system(size: 11))
-                            .foregroundStyle(caption.warning ? palette.warning : palette.muted)
+                        Text(keepAwakeOn ? caption.text : "Turn on Keep awake to use this").font(.system(size: 11))
+                            .foregroundStyle(keepAwakeOn && caption.warning ? palette.warning : palette.muted)
                             .lineLimit(1)
                     }
                     Spacer()
                     PanelSwitch(isOn: awake.lidPreferred || awake.lidBusy) { awake.setLidPreferred($0) }
-                        .disabled(awake.lidBusy)
-                        .help("Turns sleep fully off while Keep awake is on, so closing the lid doesn't stop your agents")
+                        .disabled(awake.lidBusy || !keepAwakeOn)
+                        .help(keepAwakeOn
+                              ? "Turns sleep fully off while Keep awake is on, so closing the lid doesn't stop your agents"
+                              : "Turn on Keep awake first")
                 }
+                .opacity(keepAwakeOn ? 1 : 0.45)
                 .padding(.top, 2)
             }
         }
