@@ -1246,11 +1246,14 @@ struct ProviderSection: View {
 
 /// A pill button: the keep awake durations.
 struct Chip: View {
-    /// An icon shown before the label, full strength when lit and faded otherwise.
+    /// An icon shown after the label: in its own colour when lit, faded otherwise. On a selected
+    /// (accent-filled) chip it sits on a small white disc so it stands out from the fill.
     struct Icon: Identifiable {
         let id: String
         let image: NSImage
         let lit: Bool
+        let tint: Color        // on the chip's own background
+        let tintOnDisc: Color  // on the white disc of a selected chip
     }
 
     let label: String
@@ -1261,18 +1264,21 @@ struct Chip: View {
 
     var body: some View {
         let palette = Palette(scheme: scheme)
-        let face = HStack(spacing: 6) {
+        let face = HStack(spacing: 7) {
+            Text(label)
             if !icons.isEmpty {
-                HStack(spacing: 2) {
+                HStack(spacing: 3) {
                     ForEach(icons) { icon in
                         Image(nsImage: icon.image)
                             .renderingMode(.template)
+                            .foregroundStyle(icon.lit ? (selected ? icon.tintOnDisc : icon.tint) : palette.muted)
                             .frame(width: 18, height: 18)
-                            .opacity(icon.lit ? 1 : 0.35)
+                            .padding(1.5)
+                            .background(Circle().fill(selected ? Color.white : .clear))
+                            .opacity(icon.lit ? 1 : 0.55)
                     }
                 }
             }
-            Text(label)
         }
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(selected ? Color.white : palette.text)
@@ -1332,7 +1338,9 @@ struct KeepAwakeSection: View {
         let agentIcons = Provider.allCases.map { p in
             Chip.Icon(id: p.rawValue,
                       image: providerIcon(p, fraction: Double(store.tightest(p) ?? 0) / 100, size: 18),
-                      lit: awake.isWorking(p))
+                      lit: awake.isWorking(p),
+                      tint: palette.fill(p),
+                      tintOnDisc: Palette(scheme: .light).fill(p))
         }
 
         VStack(alignment: .leading, spacing: 10) {
