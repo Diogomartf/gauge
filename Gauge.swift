@@ -1077,12 +1077,20 @@ func menuBarImage(_ items: [MenuBarItem], badge: MenuBarBadge? = nil) -> NSImage
             x += width + spacing
         }
         x -= 3
+        // The badge is a quieter companion to the readout, so it's drawn partly transparent.
+        let badgeAlpha: CGFloat = 0.7
         if let cup {
             let h = cup.size.height * badgeWidthPt / cup.size.width
-            cup.draw(in: NSRect(x: x, y: (height - h) / 2, width: badgeWidthPt, height: h))
-        } else if badge == .lid {
+            cup.draw(in: NSRect(x: x, y: (height - h) / 2, width: badgeWidthPt, height: h),
+                     from: .zero, operation: .sourceOver, fraction: badgeAlpha)
+        } else if badge == .lid, let cg = NSGraphicsContext.current?.cgContext {
+            // One layer, so the base's fill and stroke don't double up where they overlap.
+            cg.setAlpha(badgeAlpha)
+            cg.beginTransparencyLayer(auxiliaryInfo: nil)
             NSColor.black.set()
             drawLaptopOutline(in: NSRect(x: x, y: 0, width: badgeWidthPt, height: height))
+            cg.endTransparencyLayer()
+            cg.setAlpha(1)
         }
         return true
     }
