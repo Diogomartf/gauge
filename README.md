@@ -99,7 +99,7 @@ On its own, Keep awake only stops *idle* sleep: the display can still turn off, 
 
 A closed MacBook running flat out gets warm and drains its battery, so keep it plugged in and out of a bag. Gauge has safety limits for this (below), but they're a backstop, not a reason to rely on it. To remove the rule: `sudo rm /etc/sudoers.d/gauge-lid`.
 
-While Keep awake is on, the menu bar shows a cup next to the readout, or a laptop while sleep is fully off.
+While Keep awake is on, the menu bar shows a cup next to the readout, or a half-closed laptop while sleep is fully off.
 
 #### Safety limits
 
