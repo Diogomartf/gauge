@@ -95,7 +95,7 @@ Open the panel's **Keep awake** section (collapsed by default, it shows one line
 
 On its own, Keep awake only stops *idle* sleep: the display can still turn off, and closing the lid still puts the Mac to sleep.
 
-**Keep going with the lid closed** also turns sleep fully off (`pmset disablesleep 1`) whenever Keep awake is active. This needs root, so the first time you turn it on, Gauge asks for your administrator password once. It uses it to install a sudoers rule, `/etc/sudoers.d/gauge-lid`, that lets your user run only `pmset disablesleep 1` and `pmset disablesleep 0` without a password. Normal sleep comes back as soon as Keep awake stops, when Gauge quits, or on the next launch if Gauge crashed. If the lid was closed in the meantime, Gauge puts the Mac to sleep then.
+**Keep going with the lid closed** also turns sleep fully off (`pmset disablesleep 1`) whenever Keep awake is active. It's an add-on to Keep awake: while Keep awake is off, the switch is dimmed and locked. This needs root, so the first time you turn it on, Gauge asks for your administrator password once. It uses it to install a sudoers rule, `/etc/sudoers.d/gauge-lid`, that lets your user run only `pmset disablesleep 1` and `pmset disablesleep 0` without a password. Normal sleep comes back as soon as Keep awake stops, when Gauge quits, or on the next launch if Gauge crashed. If the lid was closed in the meantime, Gauge puts the Mac to sleep then.
 
 A closed MacBook running flat out gets warm and drains its battery, so keep it plugged in and out of a bag. Gauge has safety limits for this (below), but they're a backstop, not a reason to rely on it. To remove the rule: `sudo rm /etc/sudoers.d/gauge-lid`.
 
