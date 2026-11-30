@@ -1348,13 +1348,10 @@ struct ProviderSection: View {
 
 /// A pill button: the keep awake durations.
 struct Chip: View {
-    /// An icon shown after the label, on a transparent background: only its colour changes. Lit, it
-    /// takes its own colour; otherwise it's faded.
+    /// An icon shown after the label, in grey on a transparent background.
     struct Icon: Identifiable {
         let id: String
         let image: NSImage
-        let lit: Bool
-        let tint: Color
     }
 
     let label: String
@@ -1372,9 +1369,9 @@ struct Chip: View {
                     ForEach(icons) { icon in
                         Image(nsImage: icon.image)
                             .renderingMode(.template)
-                            .foregroundStyle(icon.lit ? icon.tint : palette.muted)
+                            .foregroundStyle(palette.muted)
                             .frame(width: 18, height: 18)
-                            .opacity(icon.lit ? 1 : 0.85)
+                            .opacity(0.85)
                     }
                 }
             }
@@ -1439,11 +1436,8 @@ struct KeepAwakeSection: View {
         let now = store.now
         // Each agent's logo on the button.
         let agentIcons = Provider.allCases.map { p in
-            Chip.Icon(id: p.rawValue,
-                      image: providerLogo(p, size: 18),
-                      // Claude stays in the same grey as an idle logo; Codex lights up in its blue.
-                      lit: p == .codex && awake.isWorking(p),
-                      tint: palette.fill(p))
+            // Greyscale: the status line above says who's working.
+            Chip.Icon(id: p.rawValue, image: providerLogo(p, size: 18))
         }
 
         VStack(alignment: .leading, spacing: 10) {
