@@ -978,17 +978,56 @@ struct MenuBarItem {
     let text: String
 }
 
+/// A mark after the menu bar readout while Keep awake is on.
+enum MenuBarBadge {
+    case awake        // a cup: idle sleep is held off
+    case lidClosing   // a laptop with its lid half closed: sleep is fully off, closing the lid won't sleep
+}
+
+/// Side view of a laptop with its lid half closed, on an 18-unit grid: a wedge-shaped base (thicker at
+/// the back hinge, right) and a thin lid the same length, lifted a little at the front (left).
+func drawClosingLaptop(in r: NSRect, angle: CGFloat = 13) {
+    let u = r.width / 18
+    let left = r.minX + 0.25 * u, right = r.maxX - 0.25 * u, bottom = r.midY - 3.4 * u
+    // Base: a wedge, 3.6 units at the back, 2.4 at the front, softly rounded.
+    let base = NSBezierPath()
+    base.move(to: NSPoint(x: left + 0.8 * u, y: bottom))
+    base.line(to: NSPoint(x: right - 0.8 * u, y: bottom))
+    base.curve(to: NSPoint(x: right, y: bottom + 0.8 * u), controlPoint1: NSPoint(x: right - 0.35 * u, y: bottom), controlPoint2: NSPoint(x: right, y: bottom + 0.35 * u))
+    base.line(to: NSPoint(x: right, y: bottom + 3.6 * u))
+    base.line(to: NSPoint(x: left + 0.6 * u, y: bottom + 2.4 * u))
+    base.curve(to: NSPoint(x: left, y: bottom + 1.6 * u), controlPoint1: NSPoint(x: left + 0.1 * u, y: bottom + 2.3 * u), controlPoint2: NSPoint(x: left, y: bottom + 2 * u))
+    base.line(to: NSPoint(x: left, y: bottom + 0.8 * u))
+    base.curve(to: NSPoint(x: left + 0.8 * u, y: bottom), controlPoint1: NSPoint(x: left, y: bottom + 0.35 * u), controlPoint2: NSPoint(x: left + 0.35 * u, y: bottom))
+    base.close()
+    base.fill()
+    // Lid: hinged at the back top corner, a thin plate as long as the base.
+    let lidLen = right - left - 0.2 * u, lidH = 1.9 * u
+    let lid = NSBezierPath(roundedRect: NSRect(x: -lidLen, y: 0, width: lidLen, height: lidH), xRadius: 0.6 * u, yRadius: 0.6 * u)
+    let t = NSAffineTransform()
+    t.translateX(by: right, yBy: bottom + 3.6 * u + 0.2 * u)
+    t.rotate(byDegrees: -angle)
+    lid.transform(using: t as AffineTransform)
+    lid.fill()
+}
+
 /// Draws the whole label into one template image — reliable in the menu bar, and follows its colour.
-/// `badge` is an SF Symbol drawn after the readout, e.g. while Keep awake is on.
-func menuBarImage(_ items: [MenuBarItem], badge: String? = nil) -> NSImage {
+func menuBarImage(_ items: [MenuBarItem], badge: MenuBarBadge? = nil) -> NSImage {
     let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular)
     let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
     let icon: CGFloat = 18, gap: CGFloat = 4, spacing: CGFloat = 9, height: CGFloat = 18
 
     let widths = items.map { ($0.text as NSString).size(withAttributes: attrs).width }
-    let symbol = badge.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }?
-        .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold))
-    let badgeWidth = symbol.map { spacing - 3 + $0.size.width } ?? 0
+    let cup = badge == .awake
+        ? NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold))
+        : nil
+    let badgeSize: CGFloat? = switch badge {
+    case .awake: cup?.size.width
+    case .lidClosing: icon
+    case nil: nil
+    }
+    let badgeWidth = badgeSize.map { spacing - 3 + $0 } ?? 0
     let total = widths.map { icon + gap + $0 }.reduce(0, +)
         + spacing * CGFloat(max(items.count - 1, 0)) + badgeWidth
 
@@ -1006,10 +1045,12 @@ func menuBarImage(_ items: [MenuBarItem], badge: String? = nil) -> NSImage {
             (item.text as NSString).draw(at: NSPoint(x: x, y: (height - textHeight) / 2), withAttributes: attrs)
             x += width + spacing
         }
-        if let symbol {
-            x -= 3
-            symbol.draw(in: NSRect(x: x, y: (height - symbol.size.height) / 2,
-                                   width: symbol.size.width, height: symbol.size.height))
+        x -= 3
+        if let cup {
+            cup.draw(in: NSRect(x: x, y: (height - cup.size.height) / 2, width: cup.size.width, height: cup.size.height))
+        } else if badge == .lidClosing {
+            NSColor.black.setFill()
+            drawClosingLaptop(in: NSRect(x: x, y: (height - icon) / 2, width: icon, height: icon))
         }
         return true
     }
@@ -1247,7 +1288,7 @@ struct ProviderSection: View {
 /// A pill button: the keep awake durations.
 struct Chip: View {
     /// An icon shown after the label, on a transparent background: only its colour changes. Lit, it
-    /// takes its own colour (white on a selected, accent-filled chip); otherwise it's faded.
+    /// takes its own colour; otherwise it's faded.
     struct Icon: Identifiable {
         let id: String
         let image: NSImage
@@ -1270,7 +1311,7 @@ struct Chip: View {
                     ForEach(icons) { icon in
                         Image(nsImage: icon.image)
                             .renderingMode(.template)
-                            .foregroundStyle(selected ? Color.white : icon.lit ? icon.tint : palette.muted)
+                            .foregroundStyle(icon.lit ? icon.tint : selected ? Color.white : palette.muted)
                             .frame(width: 18, height: 18)
                             .opacity(icon.lit ? 1 : selected ? 0.4 : 0.55)
                     }
@@ -1533,11 +1574,10 @@ struct GaugeApp: App {
         MenuBarExtra {
             UsageView(store: store, awake: KeepAwake.shared)
         } label: {
-            // A laptop while sleep is fully off (lid closed won't sleep), a cup while Keep awake holds off
+            // A closing laptop while sleep is fully off (lid closed won't sleep), a cup while Keep awake holds off
             // idle sleep, so neither is left on by accident.
             Image(nsImage: menuBarImage(menuBarItems(store: store, mode: mode),
-                                        badge: awake.lidActive ? "laptopcomputer"
-                                             : awake.engaged ? "cup.and.saucer.fill" : nil))
+                                        badge: awake.lidActive ? .lidClosing : awake.engaged ? .awake : nil))
         }
         .menuBarExtraStyle(.window)
     }
@@ -1579,7 +1619,7 @@ struct GaugeApp: App {
                     Image(nsImage: menuBarImage(menuBarItems(store: store, mode: m)))
                 }
             }
-            ForEach([("Awake", "cup.and.saucer.fill"), ("Lid", "laptopcomputer")], id: \.0) { label, badge in
+            ForEach([("Awake", MenuBarBadge.awake), ("Lid", .lidClosing)], id: \.0) { label, badge in
                 HStack {
                     Text(label).font(.caption).frame(width: 60, alignment: .leading)
                     Image(nsImage: menuBarImage(menuBarItems(store: store, mode: .both), badge: badge))
