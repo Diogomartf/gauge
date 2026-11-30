@@ -99,6 +99,13 @@ On its own, Keep awake only stops *idle* sleep: the display can still turn off, 
 
 A closed MacBook running flat out gets warm and drains its battery, so keep it plugged in and out of a bag. To remove the rule: `sudo rm /etc/sudoers.d/gauge-lid`.
 
+### How it works
+
+- **Staying awake.** Gauge holds a macOS power assertion (`PreventUserIdleSystemSleep`), the same mechanism `caffeinate -i` uses. You can see it in `pmset -g assertions` as "Gauge: Keep awake". Gauge releases it when Keep awake stops, and macOS drops it if Gauge quits or crashes.
+- **Spotting agent work.** Every 30 seconds, Gauge checks when a session log under `~/.claude/projects` or `~/.codex/sessions` was last written. A write in the last 10 minutes counts as working. Nothing is read from the logs for this, only their modification times.
+- **The lid.** macOS has no assertion that survives closing the lid, so this uses `pmset disablesleep 1`, a system-wide switch that only root can flip. That's why there's a one-time password prompt to install the sudoers rule. Before setting the switch, Gauge records that it did so. On the next launch after a crash it sees that record and turns the switch back off.
+- **Waking up after a closed lid.** macOS only checks the lid when it opens or closes. If the lid shut while sleep was off, clearing the switch alone would leave the Mac running, so Gauge asks it to sleep right away. It doesn't when a closed lid wouldn't normally cause sleep, e.g. with an external display connected.
+
 ## Development
 
 ```sh
