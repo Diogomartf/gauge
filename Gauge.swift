@@ -984,25 +984,27 @@ enum MenuBarBadge {
     case lid          // an open laptop: sleep is fully off, closing the lid won't sleep
 }
 
-/// An open laptop seen from the front at three-quarters, drawn as three strokes on a 28×18 sketch
-/// (y down): the screen leaning back, the base's front edge, and the hinge line.
+/// An open laptop seen from the front at three-quarters, on a 28×18 sketch (y down):
+/// the screen leaning back in outline, and the base filled.
 func drawLaptopOutline(in r: NSRect) {
     let line: CGFloat = 1.6
     let minX = 2.7 - line / 2, maxX = 26 + line / 2, minY = 4.3 - line / 2, maxY = 12.7 + line / 2
     let scale = min(r.width / (maxX - minX), r.height / (maxY - minY))
     let ox = r.midX - (maxX - minX) * scale / 2, oy = r.midY - (maxY - minY) * scale / 2
     func p(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: ox + (x - minX) * scale, y: oy + (maxY - y) * scale) }
-    for pts in [[p(7.6, 9.1), p(3.7, 4.3), p(21.2, 4.3), p(26, 9.1)],   // screen
-                [p(2.7, 12.7), p(21.9, 12.7), p(26, 9.1)],               // base front
-                [p(2.7, 12.7), p(7.6, 9.1), p(26, 9.1)]] {               // hinge
+    func shape(_ pts: [NSPoint]) -> NSBezierPath {
         let path = NSBezierPath()
         path.move(to: pts[0])
         pts.dropFirst().forEach { path.line(to: $0) }
+        path.close()
         path.lineWidth = line * scale
-        path.lineCapStyle = .round
         path.lineJoinStyle = .round
-        path.stroke()
+        return path
     }
+    shape([p(7.6, 9.1), p(3.7, 4.3), p(21.2, 4.3), p(26, 9.1)]).stroke()   // screen
+    let base = shape([p(7.6, 9.1), p(26, 9.1), p(21.9, 12.7), p(2.7, 12.7)])
+    base.fill()
+    base.stroke()
 }
 
 /// Draws the whole label into one template image — reliable in the menu bar, and follows its colour.
