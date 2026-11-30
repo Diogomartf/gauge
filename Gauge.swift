@@ -1337,18 +1337,20 @@ struct Chip: View {
                     ForEach(icons) { icon in
                         Image(nsImage: icon.image)
                             .renderingMode(.template)
-                            .foregroundStyle(icon.lit ? icon.tint : selected ? Color.white : palette.muted)
+                            .foregroundStyle(icon.lit ? icon.tint : palette.muted)
                             .frame(width: 18, height: 18)
-                            .opacity(icon.lit ? 1 : selected ? 0.4 : 0.55)
+                            .opacity(icon.lit ? 1 : 0.55)
                     }
                 }
             }
         }
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(selected ? Color.white : palette.text)
+            .font(.system(size: 11, weight: selected ? .semibold : .medium))
+            .foregroundStyle(palette.text)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 5)
-            .background(selected ? Color(nsColor: .controlAccentColor) : palette.track, in: Capsule())
+            // Selected: a stronger grey with a hairline ring, not the accent colour.
+            .background(selected ? palette.text.opacity(0.17) : palette.track, in: Capsule())
+            .overlay { if selected { Capsule().strokeBorder(palette.text.opacity(0.35), lineWidth: 1) } }
             .contentShape(Capsule())
         if renderingSnapshot {
             face
