@@ -1078,7 +1078,7 @@ func menuBarImage(_ items: [MenuBarItem], badge: MenuBarBadge? = nil) -> NSImage
         }
         x -= 3
         // The badge is a quieter companion to the readout, so it's drawn partly transparent.
-        let badgeAlpha: CGFloat = 0.7
+        let badgeAlpha: CGFloat = 0.55
         if let cup {
             let h = cup.size.height * badgeWidthPt / cup.size.width
             cup.draw(in: NSRect(x: x, y: (height - h) / 2, width: badgeWidthPt, height: h),
