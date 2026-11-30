@@ -24,7 +24,7 @@
 
 - **Keep awake**: keep the Mac from sleeping while Claude Code or Codex is working, or for 1, 2, 4 or 8 hours, or until you stop it. It can also keep going with the lid closed, so agents keep working with the laptop shut. [More below](#keep-awake)
 - **Private by design**: no network requests, no API keys, no logins. Gauge only reads files that Claude Code and Codex already write on your Mac
-- About 1,300 lines of Swift in one file, with no dependencies
+- About 1,600 lines of Swift in one file, with no dependencies
 
 ## How it gets the data
 
