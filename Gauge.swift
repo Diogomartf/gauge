@@ -1139,6 +1139,17 @@ func providerIcon(_ provider: Provider, fraction: Double, size: CGFloat) -> NSIm
     return image
 }
 
+/// The provider's logo alone, without the dial, as a template image for SwiftUI.
+func providerLogo(_ provider: Provider, size: CGFloat) -> NSImage {
+    let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+        // The logo sits inside the dial's 24-unit grid; without the dial, enlarge it to fill the space.
+        provider.logo.draw(in: rect.insetBy(dx: -rect.width * 0.2, dy: -rect.height * 0.2))
+        return true
+    }
+    image.isTemplate = true
+    return image
+}
+
 @MainActor
 func menuBarItems(store: UsageStore, mode: MenuBarMode) -> [MenuBarItem] {
     func ring(_ p: Provider) -> MenuBarItem {
@@ -1339,7 +1350,7 @@ struct Chip: View {
                             .renderingMode(.template)
                             .foregroundStyle(icon.lit ? icon.tint : palette.muted)
                             .frame(width: 18, height: 18)
-                            .opacity(icon.lit ? 1 : 0.55)
+                            .opacity(icon.lit ? 1 : 0.85)
                     }
                 }
             }
@@ -1400,10 +1411,10 @@ struct KeepAwakeSection: View {
         let caption = awake.lidCaption
         let open = expanded || renderingSnapshot
         let now = store.now
-        // Each agent's usage dial, lit while that agent is working.
+        // Each agent's logo, lit while that agent is working.
         let agentIcons = Provider.allCases.map { p in
             Chip.Icon(id: p.rawValue,
-                      image: providerIcon(p, fraction: Double(store.tightest(p) ?? 0) / 100, size: 18),
+                      image: providerLogo(p, size: 18),
                       lit: awake.isWorking(p),
                       tint: palette.fill(p))
         }
