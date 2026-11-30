@@ -333,18 +333,18 @@ enum AgentActivity {
     /// quiet for minutes in the middle of a task (a long build or test run logs nothing until it ends).
     static let grace: TimeInterval = 10 * 60
 
-    /// When Claude Code or Codex last wrote to a session log: both append to them as they work.
-    static func latest() -> Date? {
-        var newest: Date?
+    /// When Claude Code and Codex last wrote to a session log: both append to them as they work.
+    static func latest() -> [Provider: Date] {
+        var newest: [Provider: Date] = [:]
         let keys: [URLResourceKey] = [.contentModificationDateKey]
-        for root in [".claude/projects", ".codex/sessions"] {
+        for (provider, root) in [(Provider.claude, ".claude/projects"), (.codex, ".codex/sessions")] {
             guard let walker = FileManager.default.enumerator(
                 at: home.appendingPathComponent(root), includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
             ) else { continue }
             for case let url as URL in walker where url.pathExtension == "jsonl" {
                 if let date = try? url.resourceValues(forKeys: Set(keys)).contentModificationDate,
-                   date > (newest ?? .distantPast) {
-                    newest = date
+                   date > (newest[provider] ?? .distantPast) {
+                    newest[provider] = date
                 }
             }
         }
@@ -455,7 +455,7 @@ final class KeepAwake: ObservableObject {
 
     @Published private(set) var option: AwakeOption?
     @Published private(set) var until: Date?
-    @Published private(set) var lastAgentActivity: Date?
+    @Published private(set) var lastActivity: [Provider: Date] = [:]
     @Published private(set) var lidPreferred: Bool
     @Published private(set) var lidReady = false     // the sudoers rule works
     @Published private(set) var lidActive = false    // Gauge has the override set right now
@@ -490,7 +490,8 @@ final class KeepAwake: ObservableObject {
     init(sample option: AwakeOption?, lid: Bool) {
         isSample = true
         self.option = option
-        lastAgentActivity = Date().addingTimeInterval(-90)
+        if case .minutes(let m) = option { until = Date().addingTimeInterval(Double(m) * 60 - 780) }
+        lastActivity = [.claude: Date().addingTimeInterval(-90), .codex: Date().addingTimeInterval(-3 * 3600)]
         lidPreferred = lid
         lidReady = lid
         lidActive = lid && option != nil
@@ -500,8 +501,18 @@ final class KeepAwake: ObservableObject {
         UserDefaults.standard.string(forKey: Self.lastKey).flatMap(AwakeOption.init(key:)) ?? .agents
     }
 
-    var agentsWorking: Bool {
-        lastAgentActivity.map { Date().timeIntervalSince($0) < AgentActivity.grace } ?? false
+    func isWorking(_ provider: Provider) -> Bool {
+        lastActivity[provider].map { Date().timeIntervalSince($0) < AgentActivity.grace } ?? false
+    }
+
+    var workingAgents: [Provider] { Provider.allCases.filter(isWorking) }
+    var agentsWorking: Bool { !workingAgents.isEmpty }
+
+    /// Re-reads agent activity, e.g. when the panel opens, so the logos on the button are current.
+    func refreshActivity() {
+        guard !isSample else { return }
+        lastActivity = AgentActivity.latest()
+        apply()
     }
 
     /// Whether the Mac is being kept awake right now.
@@ -584,7 +595,10 @@ final class KeepAwake: ObservableObject {
         case nil:
             return "The Mac follows its normal energy rules"
         case .agents:
-            return agentsWorking ? "Awake while an agent is working" : "Waiting for Claude or Codex to start working"
+            let working = workingAgents
+            if working.isEmpty { return "Waiting for Claude or Codex to start working" }
+            if working.count == 1 { return "Awake while \(working[0].name) is working" }
+            return "Awake while Claude and Codex are working"
         case .minutes:
             guard let until else { return "" }
             return "Awake until \(clock(until.timeIntervalSince1970, from: now)) · \(countdown(to: until.timeIntervalSince1970, from: now)) left"
@@ -597,7 +611,9 @@ final class KeepAwake: ObservableObject {
     func shortStatus(now: Date) -> String? {
         switch option {
         case nil: return nil
-        case .agents: return agentsWorking ? "On · agents working" : "On · waiting for agents"
+        case .agents:
+            let names = workingAgents.map(\.name)
+            return names.isEmpty ? "On · waiting for agents" : "On · \(names.joined(separator: " and ")) working"
         case .minutes: return until.map { "On · \(countdown(to: $0.timeIntervalSince1970, from: now)) left" }
         case .forever: return "On"
         }
@@ -615,7 +631,7 @@ final class KeepAwake: ObservableObject {
     // MARK: Applying
 
     private func refresh() {
-        if option == .agents { lastAgentActivity = AgentActivity.latest() }
+        if option == .agents { lastActivity = AgentActivity.latest() }
         apply()
     }
 
@@ -1076,14 +1092,34 @@ struct ProviderSection: View {
 
 /// A pill button: the keep awake durations.
 struct Chip: View {
+    /// An icon shown before the label, full strength when lit and faded otherwise.
+    struct Icon: Identifiable {
+        let id: String
+        let image: NSImage
+        let lit: Bool
+    }
+
     let label: String
+    var icons: [Icon] = []
     let selected: Bool
     let action: () -> Void
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let palette = Palette(scheme: scheme)
-        let face = Text(label)
+        let face = HStack(spacing: 6) {
+            if !icons.isEmpty {
+                HStack(spacing: 2) {
+                    ForEach(icons) { icon in
+                        Image(nsImage: icon.image)
+                            .renderingMode(.template)
+                            .frame(width: 18, height: 18)
+                            .opacity(icon.lit ? 1 : 0.35)
+                    }
+                }
+            }
+            Text(label)
+        }
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(selected ? Color.white : palette.text)
             .frame(maxWidth: .infinity)
@@ -1123,14 +1159,27 @@ struct PanelSwitch: View {
 /// Collapsed by default to a single line, so it stays out of the way for people who don't use it.
 struct KeepAwakeSection: View {
     @ObservedObject var awake: KeepAwake
-    let now: Date
+    @ObservedObject var store: UsageStore
     @AppStorage("keepAwakeExpanded") private var expanded = false
     @Environment(\.colorScheme) private var scheme
+
+    private var agentsHelp: String {
+        let working = awake.workingAgents.map(\.name)
+        let now = working.isEmpty ? "Neither is working right now." : "\(working.joined(separator: " and ")) working now."
+        return "Stay awake while Claude Code or Codex is working, and up to 10 minutes after. \(now)"
+    }
 
     var body: some View {
         let palette = Palette(scheme: scheme)
         let caption = awake.lidCaption
         let open = expanded || renderingSnapshot
+        let now = store.now
+        // Each agent's usage dial, lit while that agent is working.
+        let agentIcons = Provider.allCases.map { p in
+            Chip.Icon(id: p.rawValue,
+                      image: providerIcon(p, fraction: Double(store.tightest(p) ?? 0) / 100, size: 18),
+                      lit: awake.isWorking(p))
+        }
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center) {
@@ -1169,8 +1218,10 @@ struct KeepAwakeSection: View {
 
             if open {
                 VStack(spacing: 6) {
-                    Chip(label: AwakeOption.agents.label, selected: awake.option == .agents) { awake.toggle(.agents) }
-                        .help("Stay awake while Claude Code or Codex is working, and up to 10 minutes after")
+                    Chip(label: AwakeOption.agents.label, icons: agentIcons, selected: awake.option == .agents) {
+                        awake.toggle(.agents)
+                    }
+                    .help(agentsHelp)
                     HStack(spacing: 6) {
                         ForEach(AwakeOption.timed) { option in
                             Chip(label: option.label, selected: awake.option == option) { awake.toggle(option) }
@@ -1215,7 +1266,7 @@ struct UsageView: View {
 
             divider.padding(.vertical, 14)
 
-            KeepAwakeSection(awake: awake, now: store.now)
+            KeepAwakeSection(awake: awake, store: store)
 
             divider.padding(.vertical, 12)
 
@@ -1226,7 +1277,10 @@ struct UsageView: View {
         .background {
             if renderingSnapshot { Color(nsColor: .windowBackgroundColor) } else { MenuMaterial() }
         }
-        .onAppear { store.reload() }
+        .onAppear {
+            store.reload()
+            awake.refreshActivity()
+        }
     }
 
     /// Snapshots can't draw AppKit controls (switch, pop-up menu), so they get look-alike shapes.
