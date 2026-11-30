@@ -984,35 +984,55 @@ enum MenuBarBadge {
     case lid          // an open laptop: sleep is fully off, closing the lid won't sleep
 }
 
-/// An open laptop in outline, seen from the front at three-quarters: a screen leaning back, the base,
-/// a filled keyboard and (when there's room) a trackpad line. Traced on a 600-unit sketch with y down.
+/// An open laptop seen from the front at three-quarters, transcribed from laptop-menu-bar.svg
+/// (a 28×18 viewBox, y down): an outlined screen and base, and a filled keyboard.
 func drawLaptopOutline(in r: NSRect) {
-    let minX: CGFloat = 50, maxX: CGFloat = 636, minY: CGFloat = 72, maxY: CGFloat = 386
+    let minX: CGFloat = -0.1, maxX: CGFloat = 28.3, minY: CGFloat = 0.85, maxY: CGFloat = 13.95
     let scale = min(r.width / (maxX - minX), r.height / (maxY - minY))
     let ox = r.midX - (maxX - minX) * scale / 2, oy = r.midY - (maxY - minY) * scale / 2
     func p(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: ox + (x - minX) * scale, y: oy + (maxY - y) * scale) }
-    // Heavier than the sketch's proportion at menu bar size, so it holds up next to text.
-    let line = max(1.5, 17 * scale)
-    func shape(_ pts: [NSPoint]) -> NSBezierPath {
-        let path = NSBezierPath()
-        path.move(to: pts[0])
-        pts.dropFirst().forEach { path.line(to: $0) }
-        path.close()
-        path.lineWidth = line
-        path.lineJoinStyle = .round
-        return path
-    }
-    shape([p(88, 74), p(524, 80), p(628, 290), p(210, 272)]).stroke()      // screen
-    shape([p(210, 272), p(628, 290), p(512, 384), p(54, 340)]).stroke()    // base
-    shape([p(190, 297), p(578, 308), p(562, 338), p(160, 326)]).fill()     // keyboard
-    if r.width >= 32 {
-        let pad = NSBezierPath()
-        pad.move(to: p(238, 352))
-        pad.line(to: p(316, 355))
-        pad.lineWidth = line * 0.8
-        pad.lineCapStyle = .round
-        pad.stroke()                                                       // trackpad
-    }
+
+    let body = NSBezierPath()
+    body.windingRule = .evenOdd
+    // Outer edge of screen and base
+    body.move(to: p(2.1, 3.2))
+    body.curve(to: p(3.1, 1), controlPoint1: p(1.285, 2.352), controlPoint2: p(1.924, 0.943))
+    body.line(to: p(21.7, 1))
+    body.curve(to: p(23.4, 1.9), controlPoint1: p(22.4, 1), controlPoint2: p(23.0, 1.3))
+    body.line(to: p(27.6, 7.4))
+    body.curve(to: p(27.2, 9.8), controlPoint1: p(28.2, 8.2), controlPoint2: p(28.0, 9.2))
+    body.line(to: p(23.1, 13.1))
+    body.curve(to: p(21.0, 13.8), controlPoint1: p(22.5, 13.6), controlPoint2: p(21.8, 13.8))
+    body.line(to: p(1.5, 13.8))
+    body.curve(to: p(0.8, 11.2), controlPoint1: p(0, 13.8), controlPoint2: p(-0.5, 11.9))
+    body.line(to: p(6.6, 8.1))
+    body.close()
+    // Screen opening
+    body.move(to: p(3.8, 2.3))
+    body.line(to: p(8.8, 7.8))
+    body.line(to: p(25.8, 7.8))
+    body.line(to: p(22.3, 2.8))
+    body.curve(to: p(21.5, 2.3), controlPoint1: p(22.1, 2.5), controlPoint2: p(21.9, 2.3))
+    body.close()
+    // Base opening
+    body.move(to: p(8.6, 9.1))
+    body.line(to: p(1.9, 12.5))
+    body.line(to: p(21, 12.5))
+    body.curve(to: p(22.3, 12.1), controlPoint1: p(21.5, 12.5), controlPoint2: p(21.9, 12.4))
+    body.line(to: p(26.1, 9.1))
+    body.close()
+    body.fill()
+
+    let keyboard = NSBezierPath()
+    keyboard.move(to: p(9.5, 9.7))
+    keyboard.line(to: p(23.5, 9.7))
+    keyboard.line(to: p(21, 11.7))
+    keyboard.line(to: p(5.8, 11.7))
+    keyboard.close()
+    keyboard.lineWidth = 0.3 * scale
+    keyboard.lineJoinStyle = .round
+    keyboard.fill()
+    keyboard.stroke()
 }
 
 /// Draws the whole label into one template image — reliable in the menu bar, and follows its colour.
@@ -1022,7 +1042,7 @@ func menuBarImage(_ items: [MenuBarItem], badge: MenuBarBadge? = nil) -> NSImage
     let icon: CGFloat = 18, gap: CGFloat = 4, spacing: CGFloat = 9, height: CGFloat = 18
 
     let widths = items.map { ($0.text as NSString).size(withAttributes: attrs).width }
-    let laptopWidth: CGFloat = 21
+    let laptopWidth: CGFloat = 24
     let cup = badge == .awake
         ? NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold))
