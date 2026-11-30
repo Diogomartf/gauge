@@ -1149,7 +1149,10 @@ func providerIcon(_ provider: Provider, fraction: Double, size: CGFloat) -> NSIm
 func providerLogo(_ provider: Provider, size: CGFloat) -> NSImage {
     let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
         // The logo sits inside the dial's 24-unit grid; without the dial, enlarge it to fill the space.
-        provider.logo.draw(in: rect.insetBy(dx: -rect.width * 0.2, dy: -rect.height * 0.2))
+        // Both logos are the same width, but Codex is round and Claude is wide and short, so Codex is
+        // drawn smaller to look the same size.
+        let grow: CGFloat = provider == .codex ? 0.12 : 0.2
+        provider.logo.draw(in: rect.insetBy(dx: -rect.width * grow, dy: -rect.height * grow))
         return true
     }
     image.isTemplate = true
@@ -1418,12 +1421,12 @@ struct KeepAwakeSection: View {
         let caption = awake.lidCaption
         let open = expanded || renderingSnapshot
         let now = store.now
-        // Each agent's logo, lit while that agent is working.
+        // Each agent's logo, lit while that agent is working: Claude in full grey, Codex in its blue.
         let agentIcons = Provider.allCases.map { p in
             Chip.Icon(id: p.rawValue,
                       image: providerLogo(p, size: 18),
                       lit: awake.isWorking(p),
-                      tint: palette.fill(p))
+                      tint: p == .claude ? palette.text : palette.fill(p))   // Claude in greyscale
         }
 
         VStack(alignment: .leading, spacing: 10) {
