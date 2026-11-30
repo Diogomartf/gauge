@@ -733,7 +733,13 @@ final class KeepAwake: ObservableObject {
         if lidFailed { return ("Couldn't set up permission. Try again", true) }
         if !lidReady { return ("Will ask for the administrator password once", false) }
         if lidPreferred, option != nil, let lidPause { return (lidPause, true) }
-        if lidActive { return ("Sleep is fully off. Mind the battery", true) }
+        if lidActive {
+            // Only a warning on battery: plugged in, a closed lid that stays awake costs nothing.
+            if Battery.read()?.onBattery == true {
+                return ("Sleep is off on battery. Stops at \(Self.lowBatteryPercent)%", true)
+            }
+            return ("Sleep is fully off, even with the lid closed", false)
+        }
         return lidPreferred ? ("Applied whenever Keep awake is on", false) : ("Ready. Turns on without a password", false)
     }
 
@@ -1359,9 +1365,10 @@ struct Chip: View {
             .foregroundStyle(palette.text)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 5)
-            // Selected: a stronger grey with a hairline ring, not the accent colour.
-            .background(selected ? palette.text.opacity(0.17) : palette.track, in: Capsule())
-            .overlay { if selected { Capsule().strokeBorder(palette.text.opacity(0.35), lineWidth: 1) } }
+            // Selected: grey with a light wash and ring of the accent colour.
+            .background(selected ? palette.text.opacity(0.12) : palette.track, in: Capsule())
+            .background(selected ? Color.accentColor.opacity(0.18) : .clear, in: Capsule())
+            .overlay { if selected { Capsule().strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1) } }
             .contentShape(Capsule())
         if renderingSnapshot {
             face
