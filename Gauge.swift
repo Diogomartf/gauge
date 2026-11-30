@@ -1423,6 +1423,7 @@ struct KeepAwakeSection: View {
     @ObservedObject var awake: KeepAwake
     @ObservedObject var store: UsageStore
     @AppStorage("keepAwakeExpanded") private var expanded = false
+    @AppStorage("keepAwakeMenuBarIcon") private var menuBarIcon = true
     @Environment(\.colorScheme) private var scheme
 
     private var agentsHelp: String {
@@ -1506,6 +1507,18 @@ struct KeepAwakeSection: View {
                         .help("Turns sleep fully off while Keep awake is on, so closing the lid doesn't stop your agents")
                 }
                 .padding(.top, 2)
+
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Show in the menu bar").font(.system(size: 12)).foregroundStyle(palette.text)
+                        Text("A cup while awake, a laptop while sleep is off").font(.system(size: 11))
+                            .foregroundStyle(palette.muted)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    PanelSwitch(isOn: menuBarIcon) { menuBarIcon = $0 }
+                        .help("Show an icon next to the usage while Keep awake is on")
+                }
             }
         }
     }
@@ -1625,6 +1638,7 @@ struct GaugeApp: App {
     @StateObject private var store = UsageStore()
     @ObservedObject private var awake = KeepAwake.shared
     @AppStorage("menuBarMode") private var mode: MenuBarMode = .both
+    @AppStorage("keepAwakeMenuBarIcon") private var keepAwakeIcon = true
 
     init() {
         let args = CommandLine.arguments
@@ -1640,9 +1654,9 @@ struct GaugeApp: App {
             UsageView(store: store, awake: KeepAwake.shared)
         } label: {
             // A laptop while sleep is fully off (lid closed won't sleep), a cup while Keep awake holds off
-            // idle sleep, so neither is left on by accident.
+            // idle sleep, so neither is left on by accident. Can be hidden from the Keep awake section.
             Image(nsImage: menuBarImage(menuBarItems(store: store, mode: mode),
-                                        badge: awake.lidActive ? .lid : awake.engaged ? .awake : nil))
+                                        badge: !keepAwakeIcon ? nil : awake.lidActive ? .lid : awake.engaged ? .awake : nil))
         }
         .menuBarExtraStyle(.window)
     }
