@@ -921,6 +921,11 @@ struct Palette {
                      : pick(0x17706B, 0x74D6CF)
     }
 
+    /// An agent's logo colour on the Keep awake button: Claude keeps its clay, Codex is blue there.
+    func logo(_ p: Provider) -> Color {
+        p == .claude ? fill(p) : pick(0x2F6FEB, 0x5B9BFF)
+    }
+
     var text: Color { system(.labelColor) }
     var muted: Color { system(.secondaryLabelColor) }
     var faint: Color { system(.tertiaryLabelColor) }
@@ -1336,7 +1341,7 @@ struct KeepAwakeSection: View {
             Chip.Icon(id: p.rawValue,
                       image: providerIcon(p, fraction: Double(store.tightest(p) ?? 0) / 100, size: 18),
                       lit: awake.isWorking(p),
-                      tint: palette.fill(p))
+                      tint: palette.logo(p))
         }
 
         VStack(alignment: .leading, spacing: 10) {
