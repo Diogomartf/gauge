@@ -16,7 +16,7 @@ set -uo pipefail
 APP="$HOME/Applications/Gauge.app"
 HEARTBEAT="$HOME/Library/Application Support/Gauge/sleep-override"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/gauge-test.XXXXXX")
-trap 'jobs -p | xargs kill 2>/dev/null; rm -rf "$WORK"' EXIT
+trap 'jobs -p | xargs kill 2>/dev/null; wait 2>/dev/null; rm -rf "$WORK"' EXIT
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 pass() { printf '\033[32mPASS\033[0m %s\n' "$*"; }
@@ -117,7 +117,7 @@ stay_awake() {
     ( while true; do echo "$(date +%s) $(lid_closed && echo closed || echo open)" >> "$log"; sleep 5; done ) &
     local start; start=$(date +%s)
     wait_for_lid "at least 3 minutes"
-    kill %1 2>/dev/null
+    kill %1 2>/dev/null; wait 2>/dev/null
     local closed gap
     closed=$(grep -c closed "$log")
     gap=$(awk 'NR > 1 && $1 - p > g {g = $1 - p} {p = $1} END {print g + 0}' "$log")
