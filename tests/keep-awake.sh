@@ -28,7 +28,8 @@ FAILED=0
 
 sleep_disabled() { pmset -g | awk '/SleepDisabled/ {print $2}'; }
 lid_closed() { ioreg -r -k AppleClamshellState -d 1 | grep -q '"AppleClamshellState" = Yes'; }
-lid_sleeps() { ioreg -r -k AppleClamshellState -d 1 | grep -q '"AppleClamshellCausesSleep" = Yes'; }
+# Not AppleClamshellCausesSleep: macOS only refreshes it when the lid moves, so it goes stale.
+lid_sleeps() { ! "$APP/Contents/MacOS/Gauge" --external-display; }
 gauge_pid() { pgrep -x Gauge; }
 watchdog_pid() { pgrep -f gauge-watchdog; }
 has_assertion() { pmset -g assertions | grep -q 'named: "Gauge: Keep awake"'; }
@@ -54,7 +55,7 @@ preflight() {
     [ "$(sleep_disabled)" = 1 ] || { echo "Sleep isn't disabled: turn on Keep awake and \"Keep going with the lid closed\"."; ok=0; }
     [ -n "$(watchdog_pid)" ] || { echo "The watchdog isn't running, though it should be whenever sleep is disabled."; ok=0; }
     if ! lid_sleeps; then
-        echo "Closing the lid wouldn't sleep this Mac right now (an external display?). Unplug it first."
+        echo "An external display is connected, so closing the lid wouldn't sleep this Mac. Unplug it first."
         ok=0
     fi
     [ "$ok" = 1 ] || exit 2

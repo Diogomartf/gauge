@@ -431,8 +431,18 @@ enum SleepOverride {
 /// The lid, as the power manager sees it.
 enum Lid {
     static var isClosed: Bool { rootDomain("AppleClamshellState") == true }
-    /// False when a closed lid shouldn't sleep anyway, e.g. with an external display connected.
-    static var closingSleeps: Bool { rootDomain("AppleClamshellCausesSleep") == true }
+    /// False when a closed lid shouldn't sleep anyway: an external display is connected (clamshell mode).
+    /// Not AppleClamshellCausesSleep: macOS only refreshes that when the lid moves, so it can still say
+    /// No from while the override was on, which would leave a closed Mac running.
+    static var closingSleeps: Bool { !externalDisplay }
+
+    static var externalDisplay: Bool {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return false }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return false }
+        return ids.prefix(Int(count)).contains { CGDisplayIsBuiltin($0) == 0 }
+    }
 
     static func sleepNow() -> Bool {
         let port = IOPMFindPowerManagement(kIOMainPortDefault)
@@ -485,8 +495,9 @@ enum Watchdog {
         rm -f "$file"
         /usr/bin/sudo -n /usr/bin/pmset disablesleep 0
         sleep 2
+        # Gauge's binary answers whether an external display is connected. If it can't run, sleep anyway.
         if /usr/sbin/ioreg -r -k AppleClamshellState -d 1 | grep -q '"AppleClamshellState" = Yes' &&
-           /usr/sbin/ioreg -r -k AppleClamshellState -d 1 | grep -q '"AppleClamshellCausesSleep" = Yes'; then
+           ! "$3" --external-display; then
           /usr/bin/pmset sleepnow
         fi
         exit 0
@@ -502,7 +513,8 @@ enum Watchdog {
         if process?.isRunning == true { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", script, "gauge-watchdog", "\(getpid())", file.path]
+        p.arguments = ["-c", script, "gauge-watchdog", "\(getpid())", file.path,
+                       Bundle.main.executablePath ?? "/nonexistent"]
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
@@ -525,7 +537,8 @@ enum Watchdog {
 @MainActor
 final class KeepAwake: ObservableObject {
     // Snapshot renders get an inert stand-in, so rendering one never touches sleep settings.
-    static let shared = CommandLine.arguments.contains("--snapshot") ? KeepAwake(sample: nil, lid: false) : KeepAwake()
+    static let shared = CommandLine.arguments.contains("--snapshot") || CommandLine.arguments.contains("--external-display")
+        ? KeepAwake(sample: nil, lid: false) : KeepAwake()
 
     @Published private(set) var option: AwakeOption?
     @Published private(set) var until: Date?
@@ -1638,6 +1651,8 @@ struct GaugeApp: App {
 
     init() {
         let args = CommandLine.arguments
+        // For the watchdog and tests/keep-awake.sh: exit 0 if an external display is connected, else 1.
+        if args.contains("--external-display") { exit(Lid.externalDisplay ? 0 : 1) }
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
             let path = args[i + 1]
             let dark = args.dropFirst(i + 2).first == "dark"
