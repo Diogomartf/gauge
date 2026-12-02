@@ -1,4 +1,4 @@
-// Draws the app icon: two nested usage gauges (clay = Claude, teal = Codex) on a dark tile.
+// Draws the app icon: two nested usage gauges (clay = Claude, blue = Codex) on a dark tile.
 // Run: swift icon/make-icon.swift icon/AppIcon-1024.png   (build.sh turns it into AppIcon.icns)
 
 import AppKit
@@ -64,7 +64,7 @@ func gauge(radius: CGFloat, width: CGFloat, fraction: CGFloat, color: CGColor) {
 }
 
 gauge(radius: 285, width: 62, fraction: 0.72, color: rgb(0xE0896A))   // Claude — clay
-gauge(radius: 195, width: 62, fraction: 0.42, color: rgb(0x4CC2BA))   // Codex — teal
+gauge(radius: 195, width: 62, fraction: 0.42, color: rgb(0x607CFF))   // Codex — blue
 
 // Hub
 ctx.setFillColor(rgb(0xF2F2F5))

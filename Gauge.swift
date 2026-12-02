@@ -4,12 +4,18 @@
 //   Claude: ~/.claude/usage-cache.json, written by statusline.sh whenever Claude Code redraws its status line.
 //   Codex:  ~/.codex/sessions/**/rollout-*.jsonl — Codex logs `rate_limits` in its token_count events.
 //
+// Keep awake: holds off idle sleep for a while, or while Claude Code or Codex is working, and can
+// keep the Mac running with the lid closed (see "Keep awake" below).
+//
 // Dev helper: `Gauge --snapshot out.png [light|dark]` renders the panel (and out-menubar.png)
 // with sample data and exits.
 
 import SwiftUI
 import ServiceManagement
 import AppKit
+import IOKit
+import IOKit.pwr_mgt
+import IOKit.ps
 
 // MARK: - Model
 
@@ -278,6 +284,643 @@ final class UsageStore: ObservableObject {
     }
 }
 
+// MARK: - Keep awake
+//
+// While a keep awake option is running, Gauge holds an idle sleep assertion, so the Mac doesn't
+// fall asleep on its own (the display can still turn off).
+//
+// "Keep going with the lid closed" goes further and also sets `pmset disablesleep 1`, which turns
+// off every kind of sleep, closing the lid included. That needs root, so the first time it's turned
+// on, Gauge installs a sudoers rule that allows exactly `pmset disablesleep 1` and `0` for this user
+// (the one administrator password prompt), and from then on uses `sudo -n`. The override is
+// system-wide and outlives the app, so Gauge clears it as soon as it isn't needed, when it quits, and
+// on the next launch if it crashed while the override was set.
+
+enum AwakeOption: Hashable, Identifiable {
+    case agents          // while Claude Code or Codex is working
+    case minutes(Int)
+    case forever
+
+    static let timed: [AwakeOption] = [.minutes(60), .minutes(120), .minutes(240), .minutes(480), .forever]
+
+    var id: String { key }
+    var key: String {
+        switch self {
+        case .agents: "agents"
+        case .minutes(let m): "\(m)m"
+        case .forever: "forever"
+        }
+    }
+    init?(key: String) {
+        switch key {
+        case "agents": self = .agents
+        case "forever": self = .forever
+        default:
+            guard key.hasSuffix("m"), let m = Int(key.dropLast()), m > 0 else { return nil }
+            self = .minutes(m)
+        }
+    }
+    var label: String {
+        switch self {
+        case .agents: "While agents work"
+        case .minutes(let m): m < 60 ? "\(m)m" : "\(m / 60)h"
+        case .forever: "∞"
+        }
+    }
+}
+
+enum AgentActivity {
+    /// How long after the last write to a session log an agent still counts as working. Agents can go
+    /// quiet for minutes in the middle of a task (a long build or test run logs nothing until it ends).
+    static let grace: TimeInterval = 10 * 60
+
+    /// When Claude Code and Codex last worked, from their session logs: both append to them as they work.
+    /// Only looks back as far as the grace period: an older time would count as idle anyway.
+    static func latest() -> [Provider: Date] {
+        var newest: [Provider: Date] = [:]
+        let keys: [URLResourceKey] = [.contentModificationDateKey]
+        for (provider, root) in [(Provider.claude, ".claude/projects"), (.codex, ".codex/sessions")] {
+            guard let walker = FileManager.default.enumerator(
+                at: home.appendingPathComponent(root), includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
+            ) else { continue }
+            var logs: [(url: URL, modified: Date)] = []
+            for case let url as URL in walker where url.pathExtension == "jsonl" {
+                if let date = try? url.resourceValues(forKeys: Set(keys)).contentModificationDate { logs.append((url, date)) }
+            }
+            // Newest first. A log's last message can't be later than its last write, so stop once no
+            // remaining file could beat what's been found, or could count as working at all.
+            let cutoff = Date().addingTimeInterval(-grace)
+            for log in logs.sorted(by: { $0.modified > $1.modified }) {
+                guard log.modified > max(newest[provider] ?? .distantPast, cutoff) else { break }
+                // Codex only writes while it works. An idle Claude Code session still appends bookkeeping
+                // (Remote Control, cost totals) every few minutes, which would keep the Mac awake for good,
+                // so for Claude use the time of the last message instead.
+                let date = provider == .claude ? lastMessage(in: log.url).map { min($0, log.modified) } : log.modified
+                if let date, date > (newest[provider] ?? .distantPast) { newest[provider] = date }
+            }
+        }
+        return newest
+    }
+
+    /// The timestamp of the last user or assistant entry (tool calls and results included) in a Claude
+    /// Code transcript, read from its tail. Nil if the tail has none.
+    static func lastMessage(in url: URL) -> Date? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let size = (try? handle.seekToEnd()) ?? 0
+        try? handle.seek(toOffset: size > 256_000 ? size - 256_000 : 0)
+        guard let data = try? handle.readToEnd() else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        for line in data.split(separator: UInt8(ascii: "\n")).reversed() {
+            guard let entry = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  let type = entry["type"] as? String, type == "user" || type == "assistant",
+                  let stamp = entry["timestamp"] as? String, let date = formatter.date(from: stamp) else { continue }
+            return date
+        }
+        return nil
+    }
+}
+
+/// `pmset disablesleep`, run through the password-free sudoers rule.
+enum SleepOverride {
+    static let rulePath = "/etc/sudoers.d/gauge-lid"
+    /// Every pmset call goes through this queue, so an older "on" can never land after a newer "off".
+    private static let queue = DispatchQueue(label: "local.gauge.pmset")
+
+    static func async(_ work: @escaping () -> Bool, then done: @escaping @MainActor (Bool) -> Void) {
+        queue.async {
+            let ok = work()
+            Task { @MainActor in done(ok) }
+        }
+    }
+    static func sync(_ work: () -> Bool) -> Bool { queue.sync(execute: work) }
+
+    /// Whether sleep is disabled system-wide right now, or nil if pmset couldn't be read.
+    static func isSet() -> Bool? {
+        let result = run("/usr/bin/pmset", ["-g"])
+        guard result.status == 0 else { return nil }
+        return result.output.range(of: #"SleepDisabled\s+1"#, options: .regularExpression) != nil
+    }
+
+    /// Sets the override without a password. Fails if the sudoers rule is missing or broken.
+    static func set(_ on: Bool) -> Bool {
+        run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "disablesleep", on ? "1" : "0"]).status == 0
+    }
+
+    /// Clears the override, skipping the call when it's already clear (e.g. an earlier "on" failed).
+    static func clear() -> Bool { isSet() == false || set(false) }
+
+    /// Checks the rule by re-applying the current state, which changes nothing. This exercises
+    /// the exact call Gauge makes, unlike `sudo -l`.
+    static func ruleWorks() -> Bool {
+        guard let current = isSet() else { return false }
+        return set(current)
+    }
+
+    /// Writes the sudoers rule (validated by visudo, removed again if invalid) after the system password
+    /// prompt. The rule names the user by uid, which can only ever be digits.
+    static func installRule() -> Bool {
+        let rule = "#\(getuid()) ALL=(root) NOPASSWD: /usr/bin/pmset disablesleep 1, /usr/bin/pmset disablesleep 0"
+        let command = "mkdir -p /etc/sudoers.d && echo '\(rule)' > \(rulePath) && chmod 0440 \(rulePath)"
+            + " && /usr/sbin/visudo -c -f \(rulePath) >/dev/null || { rm -f \(rulePath); exit 1; }"
+        return runAsAdmin(command, prompt: "Gauge will add a rule that lets it run only “pmset disablesleep”, "
+            + "so the Mac can keep going with the lid closed. This is the only time it asks for your password.")
+    }
+
+    /// Last resort when the rule stopped working while the override is set.
+    static func clearAsAdmin() -> Bool {
+        runAsAdmin("/usr/bin/pmset disablesleep 0", prompt: "Gauge needs your password to let the Mac sleep normally again.")
+    }
+
+    /// Runs a shell command as root after the system administrator password dialog. Blocks until answered.
+    private static func runAsAdmin(_ command: String, prompt: String) -> Bool {
+        func quoted(_ s: String) -> String {
+            "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        }
+        let script = "do shell script \(quoted(command)) with administrator privileges with prompt \(quoted(prompt))"
+        return run("/usr/bin/osascript", ["-e", script]).status == 0
+    }
+
+    private static func run(_ path: String, _ args: [String]) -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = args
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        do { try process.run() } catch { return (-1, "") }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+}
+
+/// The lid, as the power manager sees it.
+enum Lid {
+    static var isClosed: Bool { rootDomain("AppleClamshellState") == true }
+    /// False when a closed lid shouldn't sleep anyway: an external display is connected (clamshell mode).
+    /// Not AppleClamshellCausesSleep: macOS only refreshes that when the lid moves, so it can still say
+    /// No from while the override was on, which would leave a closed Mac running.
+    static var closingSleeps: Bool { !externalDisplay }
+
+    static var externalDisplay: Bool {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return false }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return false }
+        return ids.prefix(Int(count)).contains { CGDisplayIsBuiltin($0) == 0 }
+    }
+
+    static func sleepNow() -> Bool {
+        let port = IOPMFindPowerManagement(kIOMainPortDefault)
+        guard port != 0 else { return false }
+        defer { IOServiceClose(port) }
+        return IOPMSleepSystem(port) == kIOReturnSuccess
+    }
+
+    private static func rootDomain(_ key: String) -> Bool? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        return IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? Bool
+    }
+}
+
+/// The internal battery's state, or nil on a Mac without one.
+enum Battery {
+    static func read() -> (onBattery: Bool, percent: Int)? {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
+        for source in sources {
+            guard let d = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
+                  d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+                  let current = d[kIOPSCurrentCapacityKey] as? Int,
+                  let max = d[kIOPSMaxCapacityKey] as? Int, max > 0 else { continue }
+            return (d[kIOPSPowerSourceStateKey] as? String == kIOPSBatteryPowerValue, current * 100 / max)
+        }
+        return nil
+    }
+}
+
+/// A dead man's switch for the sleep override, for when Gauge can't clear it itself: killed (`kill -9`),
+/// crashed or hung. While the override is set, a small shell process watches a file holding Gauge's pid,
+/// which Gauge touches every 30 seconds. If Gauge's process is gone, or the file goes 2 minutes without
+/// a touch, the watchdog clears the override (the sudoers rule needs no password), puts the Mac to sleep
+/// if its lid is closed, and exits. When Gauge clears the override normally it deletes the file, and the
+/// watchdog exits without doing anything. The watchdog isn't Gauge's child in any way that matters:
+/// it keeps running after Gauge dies, which is the point.
+enum Watchdog {
+    static let file = home.appendingPathComponent("Library/Application Support/Gauge/sleep-override")
+    private static var process: Process?
+
+    private static let script = #"""
+    pid="$1"; file="$2"
+    # Runs while the file names this Gauge. Another Gauge taking over writes its own pid, and this one bows out.
+    while [ "$(cat "$file" 2>/dev/null)" = "$pid" ]; do
+      if ! kill -0 "$pid" 2>/dev/null || [ -n "$(find "$file" -mmin +2 2>/dev/null)" ]; then
+        rm -f "$file"
+        /usr/bin/sudo -n /usr/bin/pmset disablesleep 0
+        sleep 2
+        # Gauge's binary answers whether an external display is connected. If it can't run, sleep anyway.
+        if /usr/sbin/ioreg -r -k AppleClamshellState -d 1 | grep -q '"AppleClamshellState" = Yes' &&
+           ! "$3" --external-display; then
+          /usr/bin/pmset sleepnow
+        fi
+        exit 0
+      fi
+      sleep 15
+    done
+    """#
+
+    /// Writes the file and starts the watchdog, unless one is already watching.
+    static func arm() {
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data("\(getpid())".utf8).write(to: file, options: .atomic)
+        if process?.isRunning == true { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", script, "gauge-watchdog", "\(getpid())", file.path,
+                       Bundle.main.executablePath ?? "/nonexistent"]
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        process = p
+    }
+
+    /// Tells the watchdog Gauge is still alive. False if the file is gone, meaning the watchdog already
+    /// gave up on Gauge (it hung) and cleared the override.
+    static func beat() -> Bool {
+        (try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)) != nil
+    }
+
+    /// The override was cleared normally: the watchdog exits on its next check.
+    static func disarm() {
+        try? FileManager.default.removeItem(at: file)
+    }
+}
+
+@MainActor
+final class KeepAwake: ObservableObject {
+    // Snapshot renders get an inert stand-in, so rendering one never touches sleep settings.
+    static let shared = ["--snapshot", "--external-display", "--agent-activity"].contains(where: CommandLine.arguments.contains)
+        ? KeepAwake(sample: nil, lid: false) : KeepAwake()
+
+    @Published private(set) var option: AwakeOption?
+    @Published private(set) var until: Date?
+    @Published private(set) var lastActivity: [Provider: Date] = [:]
+    @Published private(set) var lidPreferred: Bool
+    @Published private(set) var lidReady = false     // the sudoers rule works
+    @Published private(set) var lidActive = false    // Gauge has the override set right now
+    @Published private(set) var lidBusy = false      // waiting on the password prompt
+    @Published private(set) var lidFailed = false
+    /// Why the lid override is paused even though it's wanted: low battery, heat, or the 12-hour cap.
+    @Published private(set) var lidPause: String?
+
+    /// Safety limits for the lid override. Below the battery threshold (on battery) or when the Mac gets
+    /// hot, the override is lifted so a closed Mac in a bag can sleep; it comes back once things recover.
+    static let lowBatteryPercent = 20, recoveredBatteryPercent = 25
+    static let lidMaxDuration: TimeInterval = 12 * 3600
+
+    private static let lidKey = "keepAwakeLidClosed"
+    private static let lastKey = "keepAwakeLastOption"
+    /// Saved before setting the override and removed once it's cleared, so a crash can be recovered from.
+    private static let markerKey = "sleepOverrideSet"
+
+    private let isSample: Bool
+    private var assertion: IOPMAssertionID = 0
+    private var ticker: Timer?
+    private var expiry: Timer?
+    private var lidWanted = false        // the override state last sent to pmset
+    private var lidGeneration = 0        // cancels a pending sleep-after-restore when things change
+    private var lidSince: Date?          // when this Keep awake session first set the override
+    private var lidCapped = false        // hit lidMaxDuration; lifted when Keep awake restarts
+    private var lowBattery = false
+    private var activity: NSObjectProtocol?   // keeps App Nap from delaying timers while running
+    private var observers: [Any] = []
+
+    private init() {
+        isSample = false
+        lidPreferred = UserDefaults.standard.bool(forKey: Self.lidKey)
+        let recover = UserDefaults.standard.bool(forKey: Self.markerKey)
+        SleepOverride.async({ SleepOverride.ruleWorks() }) { [weak self] ok in
+            guard let self else { return }
+            self.lidReady = ok
+            if !ok { self.savePreference(false) }
+        }
+        if recover { clearOverride() }
+
+        // Re-check the safety limits as soon as power or heat changes, not just on the next tick.
+        if let source = IOPSNotificationCreateRunLoopSource({ _ in
+            Task { @MainActor in KeepAwake.shared.apply() }
+        }, nil)?.takeRetainedValue() {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+        }
+        observers.append(NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
+        ) { _ in Task { @MainActor in KeepAwake.shared.apply() } })
+    }
+
+    /// A stand-in for snapshots: shows the given state, touches nothing.
+    init(sample option: AwakeOption?, lid: Bool) {
+        isSample = true
+        self.option = option
+        if case .minutes(let m) = option { until = Date().addingTimeInterval(Double(m) * 60 - 780) }
+        lastActivity = [.claude: Date().addingTimeInterval(-90), .codex: Date().addingTimeInterval(-3 * 3600)]
+        lidPreferred = lid
+        lidReady = lid
+        lidActive = lid && option != nil
+    }
+
+    var lastOption: AwakeOption {
+        UserDefaults.standard.string(forKey: Self.lastKey).flatMap(AwakeOption.init(key:)) ?? .agents
+    }
+
+    func isWorking(_ provider: Provider) -> Bool {
+        lastActivity[provider].map { Date().timeIntervalSince($0) < AgentActivity.grace } ?? false
+    }
+
+    var workingAgents: [Provider] { Provider.allCases.filter(isWorking) }
+    var agentsWorking: Bool { !workingAgents.isEmpty }
+
+    /// Re-reads agent activity, e.g. when the panel opens, so the logos on the button are current.
+    func refreshActivity() {
+        guard !isSample else { return }
+        lastActivity = AgentActivity.latest()
+        apply()
+    }
+
+    /// Whether the Mac is being kept awake right now.
+    var engaged: Bool {
+        switch option {
+        case nil: false
+        case .agents: agentsWorking
+        default: true
+        }
+    }
+
+    func toggle(_ new: AwakeOption) { option == new ? stop() : start(new) }
+
+    func start(_ new: AwakeOption) {
+        option = new
+        lidCapped = false
+        lidSince = nil
+        // A background menu bar app gets App Napped, which delays its timers by minutes. That would
+        // starve the watchdog's heartbeat (and the expiry and activity checks), so opt out while running.
+        if activity == nil, !isSample {
+            activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                             reason: "Keep awake")
+        }
+        UserDefaults.standard.set(new.key, forKey: Self.lastKey)
+        expiry?.invalidate()
+        expiry = nil
+        until = nil
+        if case .minutes(let m) = new {
+            let end = Date().addingTimeInterval(Double(m) * 60)
+            until = end
+            expiry = Timer.scheduledTimer(withTimeInterval: end.timeIntervalSinceNow, repeats: false) { [weak self] _ in
+                Task { @MainActor in self?.stop() }
+            }
+        }
+        if ticker == nil {
+            ticker = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.refresh() }
+            }
+        }
+        refresh()
+    }
+
+    func stop() {
+        option = nil
+        until = nil
+        expiry?.invalidate()
+        expiry = nil
+        ticker?.invalidate()
+        ticker = nil
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = nil
+        lidSince = nil
+        apply()
+    }
+
+    func setLidPreferred(_ on: Bool) {
+        lidFailed = false
+        guard on, !lidReady else {
+            savePreference(on)
+            apply()
+            return
+        }
+        // First use: install the sudoers rule. The password dialog is attached to the active app, and
+        // Gauge (a menu bar app) usually isn't, so bring it forward or the dialog can open behind others.
+        lidBusy = true
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let installed = SleepOverride.installRule()   // false if the dialog was cancelled
+            let works = installed && SleepOverride.sync { SleepOverride.ruleWorks() }
+            Task { @MainActor in
+                self.lidBusy = false
+                self.lidReady = works
+                self.lidFailed = installed && !works
+                self.savePreference(works)
+                self.apply()
+            }
+        }
+    }
+
+    /// Clears the override before the app exits. Runs synchronously: nothing scheduled survives quitting.
+    func restoreForQuit() {
+        guard !isSample, lidWanted || UserDefaults.standard.bool(forKey: Self.markerKey) else { return }
+        lidWanted = false
+        if SleepOverride.sync({ SleepOverride.clear() }) {
+            UserDefaults.standard.set(false, forKey: Self.markerKey)
+            Watchdog.disarm()
+            // Quitting with the lid shut (logout, pkill) would otherwise leave the Mac running: the watchdog
+            // stands down once disarmed. Same retries as sleepIfLidClosed, but blocking, since nothing
+            // scheduled runs after quit.
+            for _ in 0..<6 where Lid.isClosed {
+                if Lid.closingSleeps, Lid.sleepNow() { break }
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+        }
+    }
+
+    func status(now: Date) -> String {
+        switch option {
+        case nil:
+            return "The Mac follows its normal energy rules"
+        case .agents:
+            let working = workingAgents
+            if working.isEmpty { return "Waiting for Claude or Codex to start working" }
+            if working.count == 1 { return "Awake while \(working[0].name) is working" }
+            return "Awake while Claude and Codex are working"
+        case .minutes:
+            guard let until else { return "" }
+            return "Awake until \(clock(until.timeIntervalSince1970, from: now)) · \(countdown(to: until.timeIntervalSince1970, from: now)) left"
+        case .forever:
+            return "Awake until you turn it off"
+        }
+    }
+
+    /// One-word status for the collapsed header, or nil when off.
+    func shortStatus(now: Date) -> String? {
+        switch option {
+        case nil: return nil
+        case .agents:
+            let names = workingAgents.map(\.name)
+            return names.isEmpty ? "On · waiting for agents" : "On · \(names.joined(separator: " and ")) working"
+        case .minutes: return until.map { "On · \(countdown(to: $0.timeIntervalSince1970, from: now)) left" }
+        case .forever: return "On"
+        }
+    }
+
+    /// The caption under the lid switch, and whether it's a warning.
+    var lidCaption: (text: String, warning: Bool) {
+        if lidBusy { return ("Waiting for the administrator password…", false) }
+        if lidFailed { return ("Couldn't set up permission. Try again", true) }
+        if !lidReady { return ("Will ask for the administrator password once", false) }
+        if lidPreferred, option != nil, let lidPause { return (lidPause, true) }
+        if lidActive {
+            // Only a warning on battery: plugged in, a closed lid that stays awake costs nothing.
+            if Battery.read()?.onBattery == true {
+                return ("Sleep is off on battery. Stops at \(Self.lowBatteryPercent)%", true)
+            }
+            return ("Sleep is fully off, even with the lid closed", false)
+        }
+        return lidPreferred ? ("Applied whenever Keep awake is on", false) : ("Ready. Turns on without a password", false)
+    }
+
+    // MARK: Applying
+
+    private func refresh() {
+        if option == .agents { lastActivity = AgentActivity.latest() }
+        if lidWanted, !Watchdog.beat() {
+            // The watchdog cleared the override while Gauge wasn't responding. Start over cleanly.
+            lidWanted = false
+            lidActive = false
+            UserDefaults.standard.set(false, forKey: Self.markerKey)
+        }
+        apply()
+    }
+
+    /// Lifts the lid override on low battery, heat, or after 12 hours. Hysteresis on the battery
+    /// keeps it from flapping around the threshold.
+    private func checkLimits() {
+        if let battery = Battery.read() {
+            if battery.onBattery, battery.percent < Self.lowBatteryPercent { lowBattery = true }
+            if !battery.onBattery || battery.percent >= Self.recoveredBatteryPercent { lowBattery = false }
+        } else {
+            lowBattery = false
+        }
+        if let lidSince, Date().timeIntervalSince(lidSince) >= Self.lidMaxDuration { lidCapped = true }
+        let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+
+        if lowBattery {
+            lidPause = "Paused: battery at \(Battery.read()?.percent ?? Self.lowBatteryPercent)%"
+        } else if hot {
+            lidPause = "Paused: the Mac is running hot"
+        } else if lidCapped {
+            lidPause = "Paused after 12 hours. Restart Keep awake to resume"
+        } else {
+            lidPause = nil
+        }
+    }
+
+    fileprivate func apply() {
+        guard !isSample else { return }
+        checkLimits()
+        let on = engaged
+        if on, assertion == 0 {
+            var id: IOPMAssertionID = 0
+            if IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                                           IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                           "Gauge: Keep awake" as CFString, &id) == kIOReturnSuccess {
+                assertion = id
+            }
+        } else if !on, assertion != 0 {
+            IOPMAssertionRelease(assertion)
+            assertion = 0
+        }
+        setLid(on && lidPreferred && lidReady && lidPause == nil)
+    }
+
+    private func setLid(_ on: Bool) {
+        guard on != lidWanted else { return }
+        if on { setOverride() } else { clearOverride() }
+    }
+
+    private func setOverride() {
+        lidWanted = true
+        lidGeneration += 1
+        // Saved, and the watchdog armed, before the call: quitting, crashing or hanging before it
+        // answers must not leave an override nobody will clear.
+        UserDefaults.standard.set(true, forKey: Self.markerKey)
+        Watchdog.arm()
+        SleepOverride.async({ SleepOverride.set(true) }) { [weak self] ok in
+            guard let self, self.lidWanted else { return }
+            if ok {
+                self.lidActive = true
+                if self.lidSince == nil { self.lidSince = Date() }
+            } else {
+                // The rule stopped working: turn the feature off and say so.
+                self.lidReady = false
+                self.lidFailed = true
+                self.savePreference(false)
+                self.clearOverride()
+            }
+        }
+    }
+
+    private func clearOverride() {
+        lidWanted = false
+        lidGeneration += 1
+        let generation = lidGeneration
+        SleepOverride.async({ SleepOverride.clear() }) { [weak self] ok in
+            guard let self else { return }
+            if ok {
+                self.overrideCleared(generation)
+                return
+            }
+            self.lidReady = false
+            self.savePreference(false)
+            NSApp.activate(ignoringOtherApps: true)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ok = SleepOverride.sync { SleepOverride.clearAsAdmin() }
+                Task { @MainActor in if ok { self.overrideCleared(generation) } }
+            }
+        }
+    }
+
+    private func overrideCleared(_ generation: Int) {
+        guard !lidWanted else { return }   // a newer "on" is already on its way
+        lidActive = false
+        UserDefaults.standard.set(false, forKey: Self.markerKey)
+        Watchdog.disarm()
+        sleepIfLidClosed(generation: generation)
+    }
+
+    /// Clearing the override doesn't make macOS look at the lid again: it only checks when the lid opens
+    /// or closes. If the lid was shut meanwhile, the Mac would stay awake until the battery ran out, so do
+    /// the sleep closing it would have caused. powerd takes a moment to pick up the change, hence retries.
+    private func sleepIfLidClosed(generation: Int, attempts: Int = 10) {
+        // Keep awake itself may still be on (e.g. paused for low battery): its idle assertion doesn't
+        // stop lid sleep, so only a newer override (a new generation) cancels this.
+        guard attempts > 0, generation == lidGeneration, !lidWanted, Lid.isClosed else { return }
+        if Lid.closingSleeps, Lid.sleepNow() { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            self?.sleepIfLidClosed(generation: generation, attempts: attempts - 1)
+        }
+    }
+
+    private func savePreference(_ on: Bool) {
+        lidPreferred = on
+        UserDefaults.standard.set(on, forKey: Self.lidKey)
+    }
+}
+
 // MARK: - Formatting
 
 func countdown(to epoch: Double, from now: Date) -> String {
@@ -326,11 +969,11 @@ struct Palette {
 
     func fill(_ p: Provider) -> Color {
         p == .claude ? pick(0xC96442, 0xE0896A)   // clay
-                     : pick(0x23918B, 0x4CC2BA)   // teal
+                     : Color(hex: 0x607CFF)       // Codex blue, the same in light and dark
     }
     func ink(_ p: Provider) -> Color {
         p == .claude ? pick(0xA34A2C, 0xEFA48A)
-                     : pick(0x17706B, 0x74D6CF)
+                     : Color(hex: 0x607CFF)
     }
 
     var text: Color { system(.labelColor) }
@@ -390,15 +1033,83 @@ struct MenuBarItem {
     let text: String
 }
 
+/// A mark after the menu bar readout while Keep awake is on.
+enum MenuBarBadge {
+    case awake        // a cup: idle sleep is held off
+    case lid          // an open laptop: sleep is fully off, closing the lid won't sleep
+}
+
+/// An open laptop seen from the front at three-quarters, transcribed from laptop-menu-bar.svg
+/// (a 28×18 viewBox, y down): an outlined screen and base, and a filled keyboard.
+func drawLaptopOutline(in r: NSRect) {
+    let minX: CGFloat = -0.1, maxX: CGFloat = 28.3, minY: CGFloat = 0.85, maxY: CGFloat = 13.95
+    let scale = min(r.width / (maxX - minX), r.height / (maxY - minY))
+    let ox = r.midX - (maxX - minX) * scale / 2, oy = r.midY - (maxY - minY) * scale / 2
+    func p(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: ox + (x - minX) * scale, y: oy + (maxY - y) * scale) }
+
+    let body = NSBezierPath()
+    body.windingRule = .evenOdd
+    // Outer edge of screen and base
+    body.move(to: p(2.1, 3.2))
+    body.curve(to: p(3.1, 1), controlPoint1: p(1.285, 2.352), controlPoint2: p(1.924, 0.943))
+    body.line(to: p(21.7, 1))
+    body.curve(to: p(23.4, 1.9), controlPoint1: p(22.4, 1), controlPoint2: p(23.0, 1.3))
+    body.line(to: p(27.6, 7.4))
+    body.curve(to: p(27.2, 9.8), controlPoint1: p(28.2, 8.2), controlPoint2: p(28.0, 9.2))
+    body.line(to: p(23.1, 13.1))
+    body.curve(to: p(21.0, 13.8), controlPoint1: p(22.5, 13.6), controlPoint2: p(21.8, 13.8))
+    body.line(to: p(1.5, 13.8))
+    body.curve(to: p(0.8, 11.2), controlPoint1: p(0, 13.8), controlPoint2: p(-0.5, 11.9))
+    body.line(to: p(6.6, 8.1))
+    body.close()
+    // Screen opening
+    body.move(to: p(3.8, 2.3))
+    body.line(to: p(8.8, 7.8))
+    body.line(to: p(25.8, 7.8))
+    body.line(to: p(22.3, 2.8))
+    body.curve(to: p(21.5, 2.3), controlPoint1: p(22.1, 2.5), controlPoint2: p(21.9, 2.3))
+    body.close()
+    // Base opening
+    body.move(to: p(8.6, 9.1))
+    body.line(to: p(1.9, 12.5))
+    body.line(to: p(21, 12.5))
+    body.curve(to: p(22.3, 12.1), controlPoint1: p(21.5, 12.5), controlPoint2: p(21.9, 12.4))
+    body.line(to: p(26.1, 9.1))
+    body.close()
+    body.fill()
+
+    let keyboard = NSBezierPath()
+    keyboard.move(to: p(9.5, 9.7))
+    keyboard.line(to: p(23.5, 9.7))
+    keyboard.line(to: p(21, 11.7))
+    keyboard.line(to: p(5.8, 11.7))
+    keyboard.close()
+    keyboard.lineWidth = 0.3 * scale
+    keyboard.lineJoinStyle = .round
+    keyboard.fill()
+    keyboard.stroke()
+}
+
 /// Draws the whole label into one template image — reliable in the menu bar, and follows its colour.
-func menuBarImage(_ items: [MenuBarItem]) -> NSImage {
+func menuBarImage(_ items: [MenuBarItem], badge: MenuBarBadge? = nil) -> NSImage {
     let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular)
     let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
     let icon: CGFloat = 18, gap: CGFloat = 4, spacing: CGFloat = 9, height: CGFloat = 18
 
     let widths = items.map { ($0.text as NSString).size(withAttributes: attrs).width }
+    // Both badges share one width, so switching between them doesn't shift the label.
+    let badgeWidthPt: CGFloat = 16
+    let cup = badge == .awake
+        ? NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold))
+        : nil
+    let badgeSize: CGFloat? = switch badge {
+    case .awake, .lid: badgeWidthPt
+    case nil: nil
+    }
+    let badgeWidth = badgeSize.map { spacing - 3 + $0 } ?? 0
     let total = widths.map { icon + gap + $0 }.reduce(0, +)
-        + spacing * CGFloat(max(items.count - 1, 0))
+        + spacing * CGFloat(max(items.count - 1, 0)) + badgeWidth
 
     let image = NSImage(size: NSSize(width: ceil(max(total, 1)), height: height), flipped: false) { _ in
         var x: CGFloat = 0
@@ -413,6 +1124,22 @@ func menuBarImage(_ items: [MenuBarItem]) -> NSImage {
             let textHeight = (item.text as NSString).size(withAttributes: attrs).height
             (item.text as NSString).draw(at: NSPoint(x: x, y: (height - textHeight) / 2), withAttributes: attrs)
             x += width + spacing
+        }
+        x -= 3
+        // The badge is a quieter companion to the readout, so it's drawn partly transparent.
+        let badgeAlpha: CGFloat = 0.55
+        if let cup {
+            let h = cup.size.height * badgeWidthPt / cup.size.width
+            cup.draw(in: NSRect(x: x, y: (height - h) / 2, width: badgeWidthPt, height: h),
+                     from: .zero, operation: .sourceOver, fraction: badgeAlpha)
+        } else if badge == .lid, let cg = NSGraphicsContext.current?.cgContext {
+            // One layer, so the base's fill and stroke don't double up where they overlap.
+            cg.setAlpha(badgeAlpha)
+            cg.beginTransparencyLayer(auxiliaryInfo: nil)
+            NSColor.black.set()
+            drawLaptopOutline(in: NSRect(x: x, y: 0, width: badgeWidthPt, height: height))
+            cg.endTransparencyLayer()
+            cg.setAlpha(1)
         }
         return true
     }
@@ -469,6 +1196,20 @@ func drawProviderIcon(_ provider: Provider, in rect: NSRect, fraction: Double) {
 func providerIcon(_ provider: Provider, fraction: Double, size: CGFloat) -> NSImage {
     let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
         drawProviderIcon(provider, in: rect, fraction: fraction)
+        return true
+    }
+    image.isTemplate = true
+    return image
+}
+
+/// The provider's logo alone, without the dial, as a template image for SwiftUI.
+func providerLogo(_ provider: Provider, size: CGFloat) -> NSImage {
+    let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+        // The logo sits inside the dial's 24-unit grid; without the dial, enlarge it to fill the space.
+        // Both logos are the same width, but Codex is round and Claude is wide and short, so Codex is
+        // drawn smaller to look the same size.
+        let grow: CGFloat = provider == .codex ? 0.12 : 0.2
+        provider.logo.draw(in: rect.insetBy(dx: -rect.width * grow, dy: -rect.height * grow))
         return true
     }
     image.isTemplate = true
@@ -647,9 +1388,175 @@ struct ProviderSection: View {
     }
 }
 
+/// A pill button: the keep awake durations.
+struct Chip: View {
+    /// An icon shown after the label, in grey on a transparent background.
+    struct Icon: Identifiable {
+        let id: String
+        let image: NSImage
+    }
+
+    let label: String
+    var icons: [Icon] = []
+    let selected: Bool
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let palette = Palette(scheme: scheme)
+        let face = HStack(spacing: 7) {
+            Text(label)
+            if !icons.isEmpty {
+                HStack(spacing: 3) {
+                    ForEach(icons) { icon in
+                        Image(nsImage: icon.image)
+                            .renderingMode(.template)
+                            .foregroundStyle(palette.muted)
+                            .frame(width: 18, height: 18)
+                            .opacity(0.85)
+                    }
+                }
+            }
+        }
+            .font(.system(size: 11, weight: selected ? .semibold : .medium))
+            .foregroundStyle(palette.text)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5)
+            // Selected: grey with a light wash and ring of the accent colour.
+            .background(selected ? palette.text.opacity(0.12) : palette.track, in: Capsule())
+            .background(selected ? Color.accentColor.opacity(0.18) : .clear, in: Capsule())
+            .overlay { if selected { Capsule().strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1) } }
+            .contentShape(Capsule())
+        if renderingSnapshot {
+            face
+        } else {
+            Button(action: action) { face }.buttonStyle(.plain)
+        }
+    }
+}
+
+/// A small switch, or a look-alike in snapshots (they can't draw AppKit controls).
+struct PanelSwitch: View {
+    let isOn: Bool
+    let set: (Bool) -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if renderingSnapshot {
+            Capsule().fill(isOn ? Color(nsColor: .controlAccentColor) : Palette(scheme: scheme).track)
+                .frame(width: 26, height: 15)
+                .overlay(alignment: isOn ? .trailing : .leading) {
+                    Circle().fill(.white).padding(1.5).shadow(radius: 0.5)
+                }
+        } else {
+            Toggle("", isOn: Binding(get: { isOn }, set: set))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+        }
+    }
+}
+
+/// Collapsed by default to a single line, so it stays out of the way for people who don't use it.
+struct KeepAwakeSection: View {
+    @ObservedObject var awake: KeepAwake
+    @ObservedObject var store: UsageStore
+    @AppStorage("keepAwakeExpanded") private var expanded = false
+    @Environment(\.colorScheme) private var scheme
+
+    private var agentsHelp: String {
+        let working = awake.workingAgents.map(\.name)
+        let now = working.isEmpty ? "Neither is working right now." : "\(working.joined(separator: " and ")) working now."
+        return "Stay awake while Claude Code or Codex is working, and up to 10 minutes after. \(now)"
+    }
+
+    var body: some View {
+        let palette = Palette(scheme: scheme)
+        let caption = awake.lidCaption
+        let open = expanded || renderingSnapshot
+        let now = store.now
+        // Each agent's logo on the button.
+        let agentIcons = Provider.allCases.map { p in
+            // Greyscale: the status line above says who's working.
+            Chip.Icon(id: p.rawValue, image: providerLogo(p, size: 18))
+        }
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center) {
+                Button { expanded.toggle() } label: {
+                    HStack(alignment: open ? .firstTextBaseline : .center, spacing: 5) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(palette.muted)
+                            .rotationEffect(.degrees(open ? 90 : 0))
+                            .frame(width: 10)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Keep awake").font(.system(size: 12, weight: .semibold)).foregroundStyle(palette.text)
+                            if open {
+                                Text(awake.status(now: now)).font(.system(size: 11)).foregroundStyle(palette.muted)
+                                    .lineLimit(1)
+                                    .monospacedDigit()
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(open ? "Hide Keep awake" : "Show Keep awake")
+
+                if open {
+                    PanelSwitch(isOn: awake.option != nil) { on in
+                        on ? awake.start(awake.lastOption) : awake.stop()
+                    }
+                    .help("Start or stop keeping the Mac awake")
+                } else if let short = awake.shortStatus(now: now) {
+                    // Collapsed but running: still say so.
+                    Text(short).font(.system(size: 11)).foregroundStyle(palette.muted).monospacedDigit()
+                }
+            }
+
+            if open {
+                VStack(spacing: 6) {
+                    Chip(label: AwakeOption.agents.label, icons: agentIcons, selected: awake.option == .agents) {
+                        awake.toggle(.agents)
+                    }
+                    .help(agentsHelp)
+                    HStack(spacing: 6) {
+                        ForEach(AwakeOption.timed) { option in
+                            Chip(label: option.label, selected: awake.option == option) { awake.toggle(option) }
+                        }
+                    }
+                }
+
+                // An add-on to Keep awake: visible but dimmed and locked until Keep awake is on.
+                let keepAwakeOn = awake.option != nil
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Keep going with the lid closed").font(.system(size: 12)).foregroundStyle(palette.text)
+                        Text(keepAwakeOn ? caption.text : "Turn on Keep awake to use this").font(.system(size: 11))
+                            .foregroundStyle(keepAwakeOn && caption.warning ? palette.warning : palette.muted)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    PanelSwitch(isOn: awake.lidPreferred || awake.lidBusy) { awake.setLidPreferred($0) }
+                        .disabled(awake.lidBusy || !keepAwakeOn)
+                        .help(keepAwakeOn
+                              ? "Turns sleep fully off while Keep awake is on, so closing the lid doesn't stop your agents"
+                              : "Turn on Keep awake first")
+                }
+                .opacity(keepAwakeOn ? 1 : 0.45)
+                .padding(.top, 2)
+            }
+        }
+    }
+}
+
 struct UsageView: View {
     @ObservedObject var store: UsageStore
+    @ObservedObject var awake: KeepAwake
     @AppStorage("menuBarMode") private var mode: MenuBarMode = .both
+    @AppStorage("keepAwakeMenuBarIcon") private var keepAwakeIcon = true
     @State private var opensAtLogin = SMAppService.mainApp.status == .enabled
     @Environment(\.colorScheme) private var scheme
 
@@ -663,6 +1570,10 @@ struct UsageView: View {
                 ProviderSection(provider: provider, store: store)
             }
 
+            divider.padding(.vertical, 14)
+
+            KeepAwakeSection(awake: awake, store: store)
+
             divider.padding(.vertical, 12)
 
             if renderingSnapshot { footerStandIn(palette) } else { footer(palette) }
@@ -672,7 +1583,10 @@ struct UsageView: View {
         .background {
             if renderingSnapshot { Color(nsColor: .windowBackgroundColor) } else { MenuMaterial() }
         }
-        .onAppear { store.reload() }
+        .onAppear {
+            store.reload()
+            awake.refreshActivity()
+        }
     }
 
     /// Snapshots can't draw AppKit controls (switch, pop-up menu), so they get look-alike shapes.
@@ -708,10 +1622,19 @@ struct UsageView: View {
 
                 Spacer()
 
-                Picker("Menu bar", selection: $mode) {
-                    ForEach(MenuBarMode.allCases) { Text($0.label).tag($0) }
+                Text("Menu bar")
+                Menu {
+                    Picker("Menu bar", selection: $mode) {
+                        ForEach(MenuBarMode.allCases) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                    Divider()
+                    // A cup while Keep awake is on, a laptop while sleep is fully off.
+                    Toggle("Keep awake icon", isOn: $keepAwakeIcon)
+                } label: {
+                    Text(mode.label)
                 }
-                .pickerStyle(.menu)
                 .fixedSize()
                 .help("What the menu bar shows")
 
@@ -727,13 +1650,43 @@ struct UsageView: View {
 
 // MARK: - App
 
+/// Makes sure the sleep override is cleared however Gauge quits: from the panel, at logout, or by a
+/// plain `kill`/`pkill` (SIGTERM), which would otherwise end the process without any cleanup.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var terminateSignal: DispatchSourceSignal?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { NSApp.terminate(nil) }
+        source.resume()
+        terminateSignal = source
+        // Start now, not when the panel first opens, so a leftover override from a crash is cleared.
+        if !CommandLine.arguments.contains("--snapshot") { _ = KeepAwake.shared }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        KeepAwake.shared.restoreForQuit()
+    }
+}
+
 @main
 struct GaugeApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store = UsageStore()
+    @ObservedObject private var awake = KeepAwake.shared
     @AppStorage("menuBarMode") private var mode: MenuBarMode = .both
+    @AppStorage("keepAwakeMenuBarIcon") private var keepAwakeIcon = true
 
     init() {
         let args = CommandLine.arguments
+        // For the watchdog and tests/keep-awake.sh: exit 0 if an external display is connected, else 1.
+        if args.contains("--external-display") { exit(Lid.externalDisplay ? 0 : 1) }
+        // For tests/keep-awake.sh: when an agent last worked, as Unix time (0 if not within the grace period).
+        if args.contains("--agent-activity") {
+            print(Int(AgentActivity.latest().values.max()?.timeIntervalSince1970 ?? 0))
+            exit(0)
+        }
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
             let path = args[i + 1]
             let dark = args.dropFirst(i + 2).first == "dark"
@@ -743,9 +1696,12 @@ struct GaugeApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            UsageView(store: store)
+            UsageView(store: store, awake: KeepAwake.shared)
         } label: {
-            Image(nsImage: menuBarImage(menuBarItems(store: store, mode: mode)))
+            // A laptop while sleep is fully off (lid closed won't sleep), a cup while Keep awake holds off
+            // idle sleep, so neither is left on by accident. Can be hidden from the Menu bar menu.
+            Image(nsImage: menuBarImage(menuBarItems(store: store, mode: mode),
+                                        badge: !keepAwakeIcon ? nil : awake.lidActive ? .lid : awake.engaged ? .awake : nil))
         }
         .menuBarExtraStyle(.window)
     }
@@ -772,7 +1728,7 @@ struct GaugeApp: App {
             }
         }
 
-        let view = UsageView(store: store)
+        let view = UsageView(store: store, awake: KeepAwake(sample: .agents, lid: true))
             .background(Color(nsColor: .windowBackgroundColor))
             .environment(\.colorScheme, dark ? .dark : .light)
         let renderer = ImageRenderer(content: view)
@@ -785,6 +1741,12 @@ struct GaugeApp: App {
                 HStack {
                     Text(m.label).font(.caption).frame(width: 60, alignment: .leading)
                     Image(nsImage: menuBarImage(menuBarItems(store: store, mode: m)))
+                }
+            }
+            ForEach([("Awake", MenuBarBadge.awake), ("Lid", .lid)], id: \.0) { label, badge in
+                HStack {
+                    Text(label).font(.caption).frame(width: 60, alignment: .leading)
+                    Image(nsImage: menuBarImage(menuBarItems(store: store, mode: .both), badge: badge))
                 }
             }
         }
