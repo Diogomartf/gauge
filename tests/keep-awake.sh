@@ -27,12 +27,14 @@ FAILED=0
 # --- probes ---------------------------------------------------------------------------------------
 
 sleep_disabled() { pmset -g | awk '/SleepDisabled/ {print $2}'; }
-lid_closed() { ioreg -r -k AppleClamshellState -d 1 | grep -q '"AppleClamshellState" = Yes'; }
+# Capture first, then match: with pipefail, `cmd | grep -q` can fail on a match, since grep exits early
+# and cmd dies writing to the closed pipe.
+lid_closed() { [[ "$(ioreg -r -k AppleClamshellState -d 1)" == *'"AppleClamshellState" = Yes'* ]]; }
 # Not AppleClamshellCausesSleep: macOS only refreshes it when the lid moves, so it goes stale.
 lid_sleeps() { ! "$APP/Contents/MacOS/Gauge" --external-display; }
 gauge_pid() { pgrep -x Gauge; }
 watchdog_pid() { pgrep -f gauge-watchdog; }
-has_assertion() { pmset -g assertions | grep -q 'named: "Gauge: Keep awake"'; }
+has_assertion() { [[ "$(pmset -g assertions)" == *'named: "Gauge: Keep awake"'* ]]; }
 rule_works() { sudo -n -l /usr/bin/pmset disablesleep 0 >/dev/null 2>&1; }
 marker() { defaults read local.gauge sleepOverrideSet 2>/dev/null || echo 0; }
 
@@ -72,7 +74,7 @@ relaunch() {
 
 # Checks that sleep came back and the cleanup ran after $1 (epoch when the trigger fired).
 expect_sleep_after() {
-    local trigger=$1 within=$2 lid=$3 slept
+    local trigger=$1 within=$2 lid=$3 keep=${4:-} slept
     if [ "$lid" != closed ]; then
         unsure "the lid was open when it should have slept, so this run says nothing. Close it sooner."
         return
@@ -85,6 +87,7 @@ expect_sleep_after() {
     else
         fail "slept $((slept - trigger))s after $(date -r "$trigger" +%T), expected within ${within}s"
     fi
+    [ -n "$keep" ] && return
     [ "$(sleep_disabled)" = 0 ] && pass "SleepDisabled is back to 0" || fail "SleepDisabled is still $(sleep_disabled)"
 }
 
@@ -167,9 +170,12 @@ agents_end() {
         return
     fi
     local lid; lid=$(awk -v d="$deadline" '$1 <= d {s = $2} END {print s}' "$ticks")
-    expect_sleep_after "$deadline" 60 "$lid"
-    [ -z "$(watchdog_pid)" ] && pass "the watchdog exited" || fail "the watchdog is still running"
-    [ "$(marker)" = 0 ] && pass "the crash marker is cleared" || fail "the crash marker is still set"
+    expect_sleep_after "$deadline" 60 "$lid" keep
+    # Sleeping with the lid closed already shows the override was cleared. Its state now says nothing:
+    # any agent activity since you're back (this test run from Claude Code, say) turns it on again.
+    local by; by=$(pmset -g log | grep -E "^$(date -r "$deadline" +%Y-%m-%d).* Sleep .*Software Sleep pid=$(gauge_pid)'" | tail -1)
+    [ -n "$by" ] && pass "Gauge put it to sleep (Software Sleep pid=$(gauge_pid))" \
+        || echo "Note: the power log doesn't name Gauge as the one that put it to sleep."
 }
 
 quit_or_crash() {
