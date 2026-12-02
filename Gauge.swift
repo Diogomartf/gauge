@@ -1015,12 +1015,13 @@ var renderingSnapshot = false
 // MARK: - Menu bar label
 
 enum MenuBarMode: String, CaseIterable, Identifiable {
-    case both, highest, claude, codex
+    case both, highest, lowest, claude, codex
     var id: String { rawValue }
     var label: String {
         switch self {
         case .both: "Both"
         case .highest: "Highest"
+        case .lowest: "Lowest"
         case .claude: "Claude"
         case .codex: "Codex"
         }
@@ -1227,10 +1228,11 @@ func menuBarItems(store: UsageStore, mode: MenuBarMode) -> [MenuBarItem] {
     switch mode {
     case .claude: return [ring(.claude)]
     case .codex: return [ring(.codex)]
-    case .highest:
-        let top = available.max { (store.tightest($0) ?? 0) < (store.tightest($1) ?? 0) } ?? .claude
-        // The top provider changes as usage moves, so show its gauge icon to say which one it is.
-        return [item(top, icon: true)]
+    case .highest, .lowest:
+        let byUsage: (Provider, Provider) -> Bool = { (store.tightest($0) ?? 0) < (store.tightest($1) ?? 0) }
+        let pick = (mode == .highest ? available.max(by: byUsage) : available.min(by: byUsage)) ?? .claude
+        // Which provider this is changes as usage moves, so show its gauge icon to say which one it is.
+        return [item(pick, icon: true)]
     case .both:
         // With two numbers side by side, label each with its provider's gauge icon instead of a plain ring.
         let shown = available.isEmpty ? [Provider.claude] : available
