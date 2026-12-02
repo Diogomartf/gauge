@@ -90,7 +90,7 @@ Nothing to set up. Use Codex as normal.
 
 Open the panel's **Keep awake** section (collapsed by default, it shows one line until you click it) and pick an option. Click it again, or turn off the switch, to stop.
 
-- **While agents work**: the Mac stays awake while Claude Code or Codex is working, and for 10 minutes after their last activity. Gauge treats a write to a session log (`~/.claude/projects`, `~/.codex/sessions`) as activity. The grace period covers long builds or test runs, which write nothing until they finish
+- **While agents work**: the Mac stays awake while Claude Code or Codex is working, and for 10 minutes after their last activity. Gauge treats a new message in a Claude Code session log (`~/.claude/projects`), or any write to a Codex one (`~/.codex/sessions`), as activity. The grace period covers long builds or test runs, which write nothing until they finish
 - **1h, 2h, 4h, 8h, ∞**: stays awake for that long
 
 On its own, Keep awake only stops *idle* sleep: the display can still turn off, and closing the lid still puts the Mac to sleep.
@@ -114,7 +114,7 @@ If Gauge itself dies or hangs while the override is on, a small watchdog process
 ### How it works
 
 - **Staying awake.** Gauge holds a macOS power assertion (`PreventUserIdleSystemSleep`), the same mechanism `caffeinate -i` uses. You can see it in `pmset -g assertions` as "Gauge: Keep awake". Gauge releases it when Keep awake stops, and macOS drops it if Gauge quits or crashes.
-- **Spotting agent work.** Every 30 seconds, Gauge checks when a session log under `~/.claude/projects` or `~/.codex/sessions` was last written. A write in the last 10 minutes counts as working. Nothing is read from the logs for this, only their modification times.
+- **Spotting agent work.** Every 30 seconds, Gauge checks when a session log under `~/.claude/projects` or `~/.codex/sessions` was last written. For Codex, a write in the last 10 minutes counts as working. An idle Claude Code session still appends bookkeeping every few minutes (Remote Control, cost totals), so for Claude Gauge reads the end of each recently written log and uses the timestamp of the last user or assistant message instead. Only those timestamps are used, not the content.
 - **The lid.** macOS has no assertion that survives closing the lid, so this uses `pmset disablesleep 1`, a system-wide switch that only root can flip. That's why there's a one-time password prompt to install the sudoers rule. Before setting the switch, Gauge records that it did so. On the next launch after a crash it sees that record and turns the switch back off.
 - **The watchdog.** When the override goes on, Gauge starts a small shell process and touches a file holding its pid, `~/Library/Application Support/Gauge/sleep-override`, every 30 seconds. If Gauge's process disappears, or the file goes 2 minutes without a touch (Gauge hung), the watchdog clears the override itself, sleeps the Mac if the lid is closed, and exits. When Gauge clears the override normally, it deletes the file and the watchdog exits. While Keep awake runs, Gauge also opts out of App Nap, so its timers, and so the heartbeat, aren't delayed.
 - **Waking up after a closed lid.** macOS only checks the lid when it opens or closes. If the lid shut while sleep was off, clearing the switch alone would leave the Mac running, so Gauge asks it to sleep right away. It doesn't when a closed lid wouldn't normally cause sleep, e.g. with an external display connected.

@@ -134,37 +134,33 @@ agents_end() {
     preflight
     [ "$(defaults read local.gauge keepAwakeLastOption 2>/dev/null)" = agents ] \
         || { echo "Pick \"While agents work\" in Gauge first."; exit 2; }
-    # A fake transcript write counts as Claude working. Gauge lets go 10 minutes after the newest
-    # write to any session log (*.jsonl), checking every 30s.
+    # A fake transcript message counts as Claude working. Gauge lets go 10 minutes after the newest
+    # agent message (Claude) or log write (Codex), checking every 30s.
     FAKE="$HOME/.claude/projects/gauge-keep-awake-test"   # global: the EXIT trap runs outside this function
-    mkdir -p "$FAKE" && touch "$FAKE/test.jsonl"
+    mkdir -p "$FAKE"
+    echo "{\"type\":\"user\",\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\"}" > "$FAKE/test.jsonl"
     trap 'rm -rf "$FAKE"; jobs -p | xargs kill 2>/dev/null; wait 2>/dev/null; rm -rf "$WORK"' EXIT
     local touched; touched=$(date +%s)
     echo "Make sure Claude Code and Codex are idle: real activity would keep it awake longer."
     # One line per 5s: time and lid state, to know whether the lid was closed when it should have slept.
     local ticks="$WORK/ticks"
     ( while true; do echo "$(date +%s) $(lid_closed && echo closed || echo open)" >> "$ticks"; sleep 5; done ) &
-    # Every 30s, like Gauge: the newest write to any other session log. Sampled as it goes, since a file's
-    # mtime only keeps its latest write, and an agent still busy when you're back would hide earlier ones.
-    local writes="$WORK/writes"
-    ( while true; do
-        find "$HOME/.claude/projects" "$HOME/.codex/sessions" -name '*.jsonl' -not -path "$FAKE/*" -mmin -15 \
-            -exec stat -f '%m %N' {} + 2>/dev/null | sort -n | tail -1 >> "$writes"
-        sleep 30
-      done ) &
+    # Every 30s, like Gauge, and through Gauge's own code: when an agent last worked. Sampled as it goes,
+    # since an agent still busy when you're back would hide its earlier activity.
+    local seen="$WORK/activity"
+    ( while true; do "$APP/Contents/MacOS/Gauge" --agent-activity >> "$seen" 2>/dev/null; sleep 30; done ) &
     wait_for_lid "at least 12 minutes (it should sleep about 10-11 minutes from now)"
     local opened; opened=$(date +%s)
     kill %1 %2 2>/dev/null; wait 2>/dev/null
 
-    # Other agents may have written meanwhile, each pushing Gauge's deadline 10 minutes past its write.
-    # Follow the chain: only writes before the current deadline count, since later ones (like the one
-    # you make when you're back) came after Gauge had already let go.
-    local deadline=$((touched + 600)) last="" t f
-    sort -n -u -o "$writes" "$writes" 2>/dev/null
-    while read -r t f; do
-        if [ "$t" -gt "$touched" ] && [ "$t" -le "$deadline" ]; then deadline=$((t + 600)); last="$f at $(date -r "$t" +%T)"; fi
-    done < "$writes"
-    [ -n "$last" ] && echo "Another session was active, so Gauge's deadline moved to $(date -r "$deadline" +%T). Last write: ${last/#$HOME/~}"
+    # Other agents may have worked meanwhile, each pushing Gauge's deadline 10 minutes past their activity.
+    # Follow the chain: only activity before the current deadline counts, since later activity (like
+    # yours when you're back) came after Gauge had already let go.
+    local deadline=$((touched + 600)) last="" t
+    for t in $(sort -n -u "$seen" 2>/dev/null); do
+        if [ "$t" -gt "$touched" ] && [ "$t" -le "$deadline" ]; then deadline=$((t + 600)); last=$t; fi
+    done
+    [ -n "$last" ] && echo "Another agent worked at $(date -r "$last" +%T), so Gauge was due to let go at $(date -r "$deadline" +%T)."
 
     if [ $((deadline + 60)) -gt "$opened" ]; then
         unsure "you opened the lid at $(date -r "$opened" +%T), before Gauge was due to let go ($(date -r "$deadline" +%T)). Stop other agents, or keep the lid closed longer."

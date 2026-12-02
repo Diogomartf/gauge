@@ -334,7 +334,8 @@ enum AgentActivity {
     /// quiet for minutes in the middle of a task (a long build or test run logs nothing until it ends).
     static let grace: TimeInterval = 10 * 60
 
-    /// When Claude Code and Codex last wrote to a session log: both append to them as they work.
+    /// When Claude Code and Codex last worked, from their session logs: both append to them as they work.
+    /// Only looks back as far as the grace period: an older time would count as idle anyway.
     static func latest() -> [Provider: Date] {
         var newest: [Provider: Date] = [:]
         let keys: [URLResourceKey] = [.contentModificationDateKey]
@@ -342,14 +343,42 @@ enum AgentActivity {
             guard let walker = FileManager.default.enumerator(
                 at: home.appendingPathComponent(root), includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
             ) else { continue }
+            var logs: [(url: URL, modified: Date)] = []
             for case let url as URL in walker where url.pathExtension == "jsonl" {
-                if let date = try? url.resourceValues(forKeys: Set(keys)).contentModificationDate,
-                   date > (newest[provider] ?? .distantPast) {
-                    newest[provider] = date
-                }
+                if let date = try? url.resourceValues(forKeys: Set(keys)).contentModificationDate { logs.append((url, date)) }
+            }
+            // Newest first. A log's last message can't be later than its last write, so stop once no
+            // remaining file could beat what's been found, or could count as working at all.
+            let cutoff = Date().addingTimeInterval(-grace)
+            for log in logs.sorted(by: { $0.modified > $1.modified }) {
+                guard log.modified > max(newest[provider] ?? .distantPast, cutoff) else { break }
+                // Codex only writes while it works. An idle Claude Code session still appends bookkeeping
+                // (Remote Control, cost totals) every few minutes, which would keep the Mac awake for good,
+                // so for Claude use the time of the last message instead.
+                let date = provider == .claude ? lastMessage(in: log.url).map { min($0, log.modified) } : log.modified
+                if let date, date > (newest[provider] ?? .distantPast) { newest[provider] = date }
             }
         }
         return newest
+    }
+
+    /// The timestamp of the last user or assistant entry (tool calls and results included) in a Claude
+    /// Code transcript, read from its tail. Nil if the tail has none.
+    static func lastMessage(in url: URL) -> Date? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let size = (try? handle.seekToEnd()) ?? 0
+        try? handle.seek(toOffset: size > 256_000 ? size - 256_000 : 0)
+        guard let data = try? handle.readToEnd() else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        for line in data.split(separator: UInt8(ascii: "\n")).reversed() {
+            guard let entry = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  let type = entry["type"] as? String, type == "user" || type == "assistant",
+                  let stamp = entry["timestamp"] as? String, let date = formatter.date(from: stamp) else { continue }
+            return date
+        }
+        return nil
     }
 }
 
@@ -537,7 +566,7 @@ enum Watchdog {
 @MainActor
 final class KeepAwake: ObservableObject {
     // Snapshot renders get an inert stand-in, so rendering one never touches sleep settings.
-    static let shared = CommandLine.arguments.contains("--snapshot") || CommandLine.arguments.contains("--external-display")
+    static let shared = ["--snapshot", "--external-display", "--agent-activity"].contains(where: CommandLine.arguments.contains)
         ? KeepAwake(sample: nil, lid: false) : KeepAwake()
 
     @Published private(set) var option: AwakeOption?
@@ -1653,6 +1682,11 @@ struct GaugeApp: App {
         let args = CommandLine.arguments
         // For the watchdog and tests/keep-awake.sh: exit 0 if an external display is connected, else 1.
         if args.contains("--external-display") { exit(Lid.externalDisplay ? 0 : 1) }
+        // For tests/keep-awake.sh: when an agent last worked, as Unix time (0 if not within the grace period).
+        if args.contains("--agent-activity") {
+            print(Int(AgentActivity.latest().values.max()?.timeIntervalSince1970 ?? 0))
+            exit(0)
+        }
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
             let path = args[i + 1]
             let dark = args.dropFirst(i + 2).first == "dark"
