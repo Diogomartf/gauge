@@ -18,7 +18,7 @@
 - **Both limits for each tool**: the 5-hour session window and the weekly window
 - **Reset times**, as a clock time and a countdown
 - **Pace marker** on each bar: where you'd be if you spread usage evenly across the window. An *Above pace* warning appears when you're well ahead of it
-- **Menu bar readout**: both tools side by side, the highest of the two, or just one. Side by side, and for the highest, each tool's icon is a small dial that fills with its usage, so you can tell which tool the number is for
+- **Menu bar readout**: both tools side by side, the highest or the lowest of the two, or just one. Side by side, and for the highest or lowest, each tool's icon is a small dial that fills with its usage, so you can tell which tool the number is for
 
   <img src="docs/menubar.png" width="220" alt="Menu bar modes">
 
