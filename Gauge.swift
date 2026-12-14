@@ -1015,12 +1015,13 @@ var renderingSnapshot = false
 // MARK: - Menu bar label
 
 enum MenuBarMode: String, CaseIterable, Identifiable {
-    case both, highest, claude, codex
+    case both, highest, lowest, claude, codex
     var id: String { rawValue }
     var label: String {
         switch self {
         case .both: "Both"
         case .highest: "Highest"
+        case .lowest: "Lowest"
         case .claude: "Claude"
         case .codex: "Codex"
         }
@@ -1218,25 +1219,25 @@ func providerLogo(_ provider: Provider, size: CGFloat) -> NSImage {
 
 @MainActor
 func menuBarItems(store: UsageStore, mode: MenuBarMode) -> [MenuBarItem] {
-    func ring(_ p: Provider) -> MenuBarItem {
+    func item(_ p: Provider, icon: Bool) -> MenuBarItem {
         let pct = store.tightest(p)
-        return MenuBarItem(provider: nil, fraction: Double(pct ?? 0) / 100, text: pct.map { "\($0)%" } ?? "–")
+        return MenuBarItem(provider: icon ? p : nil, fraction: Double(pct ?? 0) / 100, text: pct.map { "\($0)%" } ?? "–")
     }
+    func ring(_ p: Provider) -> MenuBarItem { item(p, icon: false) }
     let available = store.providersWithData
     switch mode {
     case .claude: return [ring(.claude)]
     case .codex: return [ring(.codex)]
-    case .highest:
-        let top = available.max { (store.tightest($0) ?? 0) < (store.tightest($1) ?? 0) } ?? .claude
-        return [ring(top)]
+    case .highest, .lowest:
+        let byUsage: (Provider, Provider) -> Bool = { (store.tightest($0) ?? 0) < (store.tightest($1) ?? 0) }
+        let pick = (mode == .highest ? available.max(by: byUsage) : available.min(by: byUsage)) ?? .claude
+        // Which provider this is changes as usage moves, so show its gauge icon to say which one it is.
+        return [item(pick, icon: true)]
     case .both:
         // With two numbers side by side, label each with its provider's gauge icon instead of a plain ring.
         let shown = available.isEmpty ? [Provider.claude] : available
         if shown.count == 1 { return [ring(shown[0])] }
-        return shown.map { p in
-            let pct = store.tightest(p)
-            return MenuBarItem(provider: p, fraction: Double(pct ?? 0) / 100, text: pct.map { "\($0)%" } ?? "–")
-        }
+        return shown.map { item($0, icon: true) }
     }
 }
 
