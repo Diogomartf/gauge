@@ -22,9 +22,10 @@
 
   <img src="docs/menubar.png" width="220" alt="Menu bar modes">
 
+- **Open sessions**: how many Claude Code and Codex sessions are open in a terminal, and how many of them are working, e.g. *3 open · 2 working*. [More below](#open-sessions)
 - **Keep awake**: keep the Mac from sleeping while Claude Code or Codex is working, or for 1, 2, 4 or 8 hours, or until you stop it. It can also keep going with the lid closed, so agents keep working with the laptop shut. [More below](#keep-awake)
 - **Private by design**: no network requests, no API keys, no logins. Gauge only reads files that Claude Code and Codex already write on your Mac
-- About 1,600 lines of Swift in one file, with no dependencies
+- About 1,900 lines of Swift in one file, with no dependencies
 
 ## How it gets the data
 
@@ -85,6 +86,15 @@ where `$input` is the JSON your script read from stdin.
 ### Codex
 
 Nothing to set up. Use Codex as normal.
+
+## Open sessions
+
+Next to each tool's "Updated" line, the panel shows how many of its sessions are open and how many are working, e.g. *3 open · 2 working*. Hover it for details.
+
+- **Open** counts the `claude` and `codex` processes that are running in a terminal, read from the process list. Each terminal session is one process. Background processes without a terminal aren't counted: the `codex app-server` behind the Codex desktop app and IDE extension, or `claude -p` run from a script.
+- **Working** counts the sessions that did something in the last 10 minutes, the same check that [Keep awake](#keep-awake) uses. Subagents count with the session that started them. This comes from the session logs, so it can include sessions that aren't counted as open, such as Claude Code in the desktop app.
+
+The counts update every 15 seconds while the panel is open. Keep awake's status uses them too: *Awake while 2 Claude sessions are working*.
 
 ## Keep awake
 

@@ -334,32 +334,59 @@ enum AgentActivity {
     /// quiet for minutes in the middle of a task (a long build or test run logs nothing until it ends).
     static let grace: TimeInterval = 10 * 60
 
-    /// When Claude Code and Codex last worked, from their session logs: both append to them as they work.
-    /// Only looks back as far as the grace period: an older time would count as idle anyway.
-    static func latest() -> [Provider: Date] {
-        var newest: [Provider: Date] = [:]
+    struct Scan {
+        /// When each agent last worked.
+        var latest: [Provider: Date] = [:]
+        /// How many of each agent's sessions worked within the grace period.
+        var working: [Provider: Int] = [:]
+    }
+
+    /// When Claude Code and Codex last worked, and how many sessions did, from their session logs: both
+    /// append to them as they work. Only looks back as far as the grace period: anything older counts as idle.
+    static func scan() -> Scan {
+        var result = Scan()
         let keys: [URLResourceKey] = [.contentModificationDateKey]
+        let cutoff = Date().addingTimeInterval(-grace)
         for (provider, root) in [(Provider.claude, ".claude/projects"), (.codex, ".codex/sessions")] {
+            let rootURL = home.appendingPathComponent(root)
             guard let walker = FileManager.default.enumerator(
-                at: home.appendingPathComponent(root), includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
+                at: rootURL, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
             ) else { continue }
-            var logs: [(url: URL, modified: Date)] = []
+            var sessions: Set<String> = []
             for case let url as URL in walker where url.pathExtension == "jsonl" {
-                if let date = try? url.resourceValues(forKeys: Set(keys)).contentModificationDate { logs.append((url, date)) }
-            }
-            // Newest first. A log's last message can't be later than its last write, so stop once no
-            // remaining file could beat what's been found, or could count as working at all.
-            let cutoff = Date().addingTimeInterval(-grace)
-            for log in logs.sorted(by: { $0.modified > $1.modified }) {
-                guard log.modified > max(newest[provider] ?? .distantPast, cutoff) else { break }
+                // A log's last message can't be later than its last write, so an older log can't count.
+                guard let modified = try? url.resourceValues(forKeys: Set(keys)).contentModificationDate,
+                      modified > cutoff else { continue }
                 // Codex only writes while it works. An idle Claude Code session still appends bookkeeping
                 // (Remote Control, cost totals) every few minutes, which would keep the Mac awake for good,
                 // so for Claude use the time of the last message instead.
-                let date = provider == .claude ? lastMessage(in: log.url).map { min($0, log.modified) } : log.modified
-                if let date, date > (newest[provider] ?? .distantPast) { newest[provider] = date }
+                let date = provider == .claude ? lastMessage(in: url).map { min($0, modified) } : modified
+                guard let date, date > cutoff else { continue }
+                sessions.insert(sessionKey(url, root: rootURL, provider: provider))
+                if date > (result.latest[provider] ?? .distantPast) { result.latest[provider] = date }
+            }
+            if !sessions.isEmpty { result.working[provider] = sessions.count }
+        }
+        return result
+    }
+
+    /// Which session a log belongs to, so subagents count with the session that started them.
+    /// Claude: <project>/<session>.jsonl, and its subagents under <project>/<session>/subagents/.
+    /// Codex: each thread has its own file, and every thread of a session shares the session_id in its first line.
+    static func sessionKey(_ url: URL, root: URL, provider: Provider) -> String {
+        if provider == .claude {
+            let parts = url.pathComponents.dropFirst(root.pathComponents.count).prefix(2)
+            return parts.map { $0.hasSuffix(".jsonl") ? String($0.dropLast(6)) : $0 }.joined(separator: "/")
+        }
+        if let handle = try? FileHandle(forReadingFrom: url) {
+            defer { try? handle.close() }
+            if let head = try? handle.read(upToCount: 4096),
+               let match = String(decoding: head, as: UTF8.self)
+                   .firstMatch(of: #/"session_id"\s*:\s*"([^"]+)"/#) {
+                return String(match.1)
             }
         }
-        return newest
+        return url.path
     }
 
     /// The timestamp of the last user or assistant entry (tool calls and results included) in a Claude
@@ -379,6 +406,49 @@ enum AgentActivity {
             return date
         }
         return nil
+    }
+}
+
+/// Claude Code and Codex sessions open in a terminal, from the process list. Each session is one
+/// `claude` or `codex` process. Background ones without a terminal (Codex's app-server for the desktop app
+/// and IDE extension, `claude -p` in scripts) aren't counted.
+enum OpenSessions {
+    static func count() -> [Provider: Int] {
+        var pids = [pid_t](repeating: 0, count: Int(max(proc_listallpids(nil, 0), 0)) + 64)
+        let found = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
+        // pid → (provider, parent pid), for this user's processes that have a terminal.
+        var sessions: [pid_t: (provider: Provider, parent: pid_t)] = [:]
+        for pid in pids.prefix(max(found, 0)) where pid > 0 {
+            var info = proc_bsdinfo()
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size)) > 0,
+                  info.pbi_uid == getuid(), info.e_tdev != UInt32.max,   // NODEV: no terminal
+                  let name = argv0(pid).map({ ($0 as NSString).lastPathComponent }),
+                  let provider = Provider(rawValue: name) else { continue }
+            sessions[pid] = (provider, pid_t(info.pbi_ppid))
+        }
+        // A launcher that runs the real binary as its child (npm's codex wrapper) is one session, not two.
+        var counts: [Provider: Int] = [:]
+        for (_, s) in sessions where sessions[s.parent]?.provider != s.provider {
+            counts[s.provider, default: 0] += 1
+        }
+        return counts
+    }
+
+    /// The name a process was started as (what `ps` shows). Not the process name: Claude Code's binary
+    /// is named after its version (…/claude/versions/2.1.352), reached through a `claude` symlink.
+    private static func argv0(_ pid: pid_t) -> String? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > 4 else { return nil }
+        // Layout: argc (Int32), the executable path, NUL padding, then argv[0].
+        var start = 4
+        while start < size, buffer[start] != 0 { start += 1 }
+        while start < size, buffer[start] == 0 { start += 1 }
+        var end = start
+        while end < size, buffer[end] != 0 { end += 1 }
+        return end > start ? String(decoding: buffer[start..<end], as: UTF8.self) : nil
     }
 }
 
@@ -572,6 +642,10 @@ final class KeepAwake: ObservableObject {
     @Published private(set) var option: AwakeOption?
     @Published private(set) var until: Date?
     @Published private(set) var lastActivity: [Provider: Date] = [:]
+    /// Sessions open in a terminal, and sessions that worked within the grace period (from their logs,
+    /// so it can include sessions without a terminal, such as Claude Code in the desktop app).
+    @Published private(set) var openSessions: [Provider: Int] = [:]
+    @Published private(set) var workingSessions: [Provider: Int] = [:]
     @Published private(set) var lidPreferred: Bool
     @Published private(set) var lidReady = false     // the sudoers rule works
     @Published private(set) var lidActive = false    // Gauge has the override set right now
@@ -630,6 +704,8 @@ final class KeepAwake: ObservableObject {
         self.option = option
         if case .minutes(let m) = option { until = Date().addingTimeInterval(Double(m) * 60 - 780) }
         lastActivity = [.claude: Date().addingTimeInterval(-90), .codex: Date().addingTimeInterval(-3 * 3600)]
+        openSessions = [.claude: 3, .codex: 1]
+        workingSessions = [.claude: 2]
         lidPreferred = lid
         lidReady = lid
         lidActive = lid && option != nil
@@ -644,12 +720,32 @@ final class KeepAwake: ObservableObject {
     }
 
     var workingAgents: [Provider] { Provider.allCases.filter(isWorking) }
+
+    /// How many of an agent's sessions are working: at least 1 while it counts as working.
+    func workingCount(_ provider: Provider) -> Int {
+        isWorking(provider) ? max(workingSessions[provider] ?? 0, 1) : 0
+    }
+
+    /// Who's working, by session: "Claude", "2 Claude sessions", "Claude and 3 Codex sessions".
+    var workingPhrase: String {
+        workingAgents.map { p in
+            let n = workingCount(p)
+            return n == 1 ? p.name : "\(n) \(p.name) sessions"
+        }.joined(separator: " and ")
+    }
+
+    private func scanActivity() {
+        let scan = AgentActivity.scan()
+        lastActivity = scan.latest
+        workingSessions = scan.working
+        openSessions = OpenSessions.count()
+    }
     var agentsWorking: Bool { !workingAgents.isEmpty }
 
     /// Re-reads agent activity, e.g. when the panel opens, so the logos on the button are current.
     func refreshActivity() {
         guard !isSample else { return }
-        lastActivity = AgentActivity.latest()
+        scanActivity()
         apply()
     }
 
@@ -754,8 +850,8 @@ final class KeepAwake: ObservableObject {
         case .agents:
             let working = workingAgents
             if working.isEmpty { return "Waiting for Claude or Codex to start working" }
-            if working.count == 1 { return "Awake while \(working[0].name) is working" }
-            return "Awake while Claude and Codex are working"
+            let several = working.map(workingCount).reduce(0, +) > 1
+            return "Awake while \(workingPhrase) \(several ? "are" : "is") working"
         case .minutes:
             guard let until else { return "" }
             return "Awake until \(clock(until.timeIntervalSince1970, from: now)) · \(countdown(to: until.timeIntervalSince1970, from: now)) left"
@@ -769,8 +865,11 @@ final class KeepAwake: ObservableObject {
         switch option {
         case nil: return nil
         case .agents:
-            let names = workingAgents.map(\.name)
-            return names.isEmpty ? "On · waiting for agents" : "On · \(names.joined(separator: " and ")) working"
+            let working = workingAgents
+            let total = working.map(workingCount).reduce(0, +)
+            if working.isEmpty { return "On · waiting for agents" }
+            return total > working.count ? "On · \(total) sessions working"
+                : "On · \(working.map(\.name).joined(separator: " and ")) working"
         case .minutes: return until.map { "On · \(countdown(to: $0.timeIntervalSince1970, from: now)) left" }
         case .forever: return "On"
         }
@@ -795,7 +894,7 @@ final class KeepAwake: ObservableObject {
     // MARK: Applying
 
     private func refresh() {
-        if option == .agents { lastActivity = AgentActivity.latest() }
+        if option == .agents { scanActivity() }
         if lidWanted, !Watchdog.beat() {
             // The watchdog cleared the override while Gauge wasn't responding. Start over cleanly.
             lidWanted = false
@@ -1323,7 +1422,21 @@ struct LimitRow: View {
 struct ProviderSection: View {
     let provider: Provider
     @ObservedObject var store: UsageStore
+    @ObservedObject var awake: KeepAwake
     @Environment(\.colorScheme) private var scheme
+
+    /// "3 open · 2 working", or nil when there are no sessions to speak of.
+    private var sessions: (text: String, help: String)? {
+        let open = awake.openSessions[provider] ?? 0
+        let working = awake.workingCount(provider)
+        guard open > 0 || working > 0 else { return nil }
+        let text = [open > 0 ? "\(open) open" : nil, working > 0 ? "\(working) working" : nil]
+            .compactMap { $0 }.joined(separator: " · ")
+        let sessions = open == 1 ? "1 \(provider.app) session" : "\(open) \(provider.app) sessions"
+        let help = "\(sessions) open in a terminal. \(working) worked in the last 10 minutes, "
+            + "which keeps the Mac awake when Keep awake is set to While agents work."
+        return (text, help)
+    }
 
     var body: some View {
         let usage = store.usage[provider]
@@ -1367,10 +1480,17 @@ struct ProviderSection: View {
                 if let m = store.minutesSinceUpdate(provider) {
                     let stale = m >= 30
                     Circle().fill(stale ? palette.warning : palette.fresh).frame(width: 6, height: 6)
-                    Text(stale ? "\(ago(minutes: m)) · open \(provider.app) to refresh" : ago(minutes: m))
+                    // The hint makes room for the session count: with a session open, it's less needed.
+                    Text(stale && sessions == nil ? "\(ago(minutes: m)) · open \(provider.app) to refresh" : ago(minutes: m))
                         .lineLimit(1)
                 }
-                Spacer()
+                Spacer(minLength: 8)
+                if let sessions {
+                    Text(sessions.text)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                        .help(sessions.help)
+                }
                 if renderingSnapshot {
                     Image(systemName: "arrow.up.forward.app")
                 } else {
@@ -1466,8 +1586,7 @@ struct KeepAwakeSection: View {
     @Environment(\.colorScheme) private var scheme
 
     private var agentsHelp: String {
-        let working = awake.workingAgents.map(\.name)
-        let now = working.isEmpty ? "Neither is working right now." : "\(working.joined(separator: " and ")) working now."
+        let now = awake.agentsWorking ? "\(awake.workingPhrase) working now." : "Neither is working right now."
         return "Stay awake while Claude Code or Codex is working, and up to 10 minutes after. \(now)"
     }
 
@@ -1568,7 +1687,7 @@ struct UsageView: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(Provider.allCases.enumerated()), id: \.element) { index, provider in
                 if index > 0 { divider.padding(.vertical, 14) }
-                ProviderSection(provider: provider, store: store)
+                ProviderSection(provider: provider, store: store, awake: awake)
             }
 
             divider.padding(.vertical, 14)
@@ -1581,12 +1700,19 @@ struct UsageView: View {
         }
         .padding(16)
         .frame(width: 320)
+        // Pinned to the top: when the panel shrinks (Keep awake collapsing), the window resizes a frame or
+        // two after the content, which would otherwise sit centred in the old, taller window for a moment.
+        .frame(maxHeight: .infinity, alignment: .top)
         .background {
             if renderingSnapshot { Color(nsColor: .windowBackgroundColor) } else { MenuMaterial() }
         }
-        .onAppear {
-            store.reload()
-            awake.refreshActivity()
+        .onAppear { store.reload() }
+        // Session counts and agent activity, kept current while the panel is open.
+        .task {
+            while !Task.isCancelled {
+                awake.refreshActivity()
+                try? await Task.sleep(for: .seconds(15))
+            }
         }
     }
 
@@ -1685,7 +1811,7 @@ struct GaugeApp: App {
         if args.contains("--external-display") { exit(Lid.externalDisplay ? 0 : 1) }
         // For tests/keep-awake.sh: when an agent last worked, as Unix time (0 if not within the grace period).
         if args.contains("--agent-activity") {
-            print(Int(AgentActivity.latest().values.max()?.timeIntervalSince1970 ?? 0))
+            print(Int(AgentActivity.scan().latest.values.max()?.timeIntervalSince1970 ?? 0))
             exit(0)
         }
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
